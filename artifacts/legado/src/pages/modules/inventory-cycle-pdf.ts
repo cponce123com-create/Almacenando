@@ -50,7 +50,7 @@ export function exportCountSheetPdf(list: CycleProduct[], rangeLabel: string): v
   doc.text(`Almacén Q1  ·  Fecha: ${displayDate}`, margin, 26);
   doc.setFontSize(8.5);
   doc.setTextColor(71, 85, 105);
-  doc.text(`Selección: ${rangeLabel}  ·  ${products.length} productos priorizados`, margin, 33);
+  doc.text(doc.splitTextToSize(`${products.length} productos  ·  Selección: ${rangeLabel}`, pageWidth - margin * 2)[0], margin, 33);
   doc.text("Marque si tiene etiqueta; anote el lote, el peso físico y la tara. Use la ubicación para encontrar cada producto.", margin, 39);
 
   let x = margin;
