@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { getAuthHeaders, refreshAccessToken } from "@/hooks/use-auth";
 import { photoSrc } from "@/lib/photo";
-import { Search, X, ChevronsUpDown, ImageOff, Box, PackageX, CheckCircle2, AlertTriangle, TrendingUp, TrendingDown, ClipboardList, Loader2, Camera } from "lucide-react";
+import { X, ImageOff, Box, PackageX, CheckCircle2, AlertTriangle, TrendingUp, TrendingDown, ClipboardList, Loader2, Camera } from "lucide-react";
 
 // ── Shared types ──────────────────────────────────────────────────────────────
 
@@ -62,13 +62,13 @@ export interface BoxEntry {
 // ── Shared constants ──────────────────────────────────────────────────────────
 
 export const WAREHOUSES = ["QA", "Q1", "QP", "QL", "QC", "QD"] as const;
-export const NUM_BOXES = 2;
+export const NUM_BOXES = 1;
 
 /** Taras predefinidas para el dropdown */
 export const TARE_PRESETS = [
   { label: "Sin tara", value: "0" },
   { label: "1.5 kg", value: "1.5" },
-  { label: "1.8 kg (Colorantes)", value: "1.8" },
+  { label: "1.8 kg", value: "1.8" },
   { label: "2 kg", value: "2" },
   { label: "4 kg", value: "4" },
   { label: "6 kg", value: "6" },
@@ -76,20 +76,15 @@ export const TARE_PRESETS = [
   { label: "Otro…", value: "otro" },
 ] as const;
 
-/**
- * Determina si un código de producto está en el rango de colorantes
- * (0200-0000 a 0299-9999) y devuelve la tara automática de 1.8 kg.
- */
-export function getAutoTare(code: string): number | null {
-  // Extraer los primeros 4 dígitos del código (ej: "0200-0000" → "0200")
-  const prefix = code.replace(/[^0-9]/g, "").slice(0, 4);
-  if (!prefix || prefix.length < 4) return null;
-  const num = Number(prefix);
-  if (num >= 200 && num <= 299) return 1.8;
-  return null;
+/** Tara habitual de los colorantes (códigos 0200 a 0299). No se aplica sola: el formulario la ofrece. */
+export const COLORANT_TARE = 1.8;
+export function isColorantCode(code: string): boolean {
+  const prefix = Number(code.replace(/[^0-9]/g, "").slice(0, 4));
+  return prefix >= 200 && prefix <= 299;
 }
 
-export const newBox = (tare = ""): BoxEntry => ({ weight: "", tare, customTare: "", netWeight: "0.000", lot: "" });
+/** Toda caja empieza sin tara. */
+export const newBox = (): BoxEntry => ({ weight: "", tare: "0", customTare: "", netWeight: "0.000", lot: "" });
 
 /** Identifica un formulario: si se reenvía por un corte de red, el servidor no lo guarda dos veces. */
 export const newRequestId = () =>
@@ -377,85 +372,6 @@ export function BarcodeScanner({ products, onProductFound, onClose }: {
           </Button>
         </div>
       </div>
-    </div>
-  );
-}
-
-// ── ProductCombobox ───────────────────────────────────────────────────────────
-
-export function ProductCombobox({ products, value, onChange }: {
-  products: Product[]; value: string; onChange: (id: string) => void;
-}) {
-  const [query, setQuery] = useState("");
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const selected = products.find(p => p.id === value);
-
-  useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        if (!value) setQuery("");
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [value]);
-
-  const filtered = useMemo(() => {
-    const q = query.toLowerCase().trim();
-    if (!q) return products;
-    return products.filter(p => p.code.toLowerCase().includes(q) || p.name.toLowerCase().includes(q));
-  }, [products, query]);
-
-  return (
-    <div ref={containerRef} className="relative">
-      <div className="relative">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
-        <input
-          ref={inputRef}
-          type="text"
-          className="w-full pl-9 pr-9 py-2 text-sm border border-input rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-0 placeholder:text-muted-foreground"
-          placeholder={selected ? "" : "Buscar por código o nombre..."}
-          value={open ? query : (selected ? "" : query)}
-          onFocus={() => { setOpen(true); setQuery(""); }}
-          onChange={e => { setQuery(e.target.value); setOpen(true); }}
-        />
-        {selected && !open && (
-          <div className="absolute inset-0 flex items-center pl-9 pr-9 pointer-events-none">
-            <span className="text-sm text-slate-900 truncate">
-              <span className="font-mono text-slate-500 text-xs mr-1">{selected.code}</span>
-              {selected.name}
-            </span>
-          </div>
-        )}
-        {selected ? (
-          <button type="button" onClick={() => { onChange(""); setQuery(""); setOpen(false); setTimeout(() => inputRef.current?.focus(), 0); }}
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700">
-            <X className="w-4 h-4" />
-          </button>
-        ) : (
-          <ChevronsUpDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
-        )}
-      </div>
-      {open && (
-        <div className="absolute z-50 mt-1 w-full bg-white border border-slate-200 rounded-md shadow-lg max-h-60 overflow-y-auto">
-          {filtered.length === 0 ? (
-            <div className="px-4 py-3 text-sm text-slate-500 text-center">No se encontraron productos</div>
-          ) : (
-            filtered.map(p => (
-              <button key={p.id} type="button"
-                onClick={() => { onChange(p.id); setQuery(""); setOpen(false); }}
-                className="w-full text-left px-4 py-2.5 text-sm hover:bg-slate-50 flex items-baseline gap-2 border-b border-slate-50 last:border-0">
-                <span className="font-mono text-xs text-slate-400 shrink-0">{p.code}</span>
-                <span className="text-slate-800 truncate">{p.name}</span>
-                <span className="ml-auto text-xs text-slate-400 shrink-0">{p.unit}</span>
-              </button>
-            ))
-          )}
-        </div>
-      )}
     </div>
   );
 }

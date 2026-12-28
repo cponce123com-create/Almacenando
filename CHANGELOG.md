@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-28 — Registro de inventario más rápido
+
+- Toda caja sale "Sin tara". La de colorantes (1.8 kg) ya no se aplica sola: se ofrece con un botón. Las cajas siguientes repiten la tara de la anterior.
+- Buscador de ubicaciones que marca las que ya tienen conteo en el ciclo, y propone la última usada y la que sigue. Encuentra "c01n1" aunque se escriba sin guion.
+- El buscador de productos muestra primero los que faltan y cuánto se contó de los demás.
+- "Guardar y contar otro" conserva la ubicación y deja lista la búsqueda del siguiente producto.
+- "Varias iguales" agrega de una vez cajas del mismo peso. Enter pasa a la caja siguiente.
+- El total y los botones de guardar quedan siempre a la vista. Salir con pesos sin guardar pide confirmación.
+- Nuevo `GET /inventory/count-context` con el avance por ubicación y producto.
+
 ## 2026-12-28 — Integridad de la toma de inventario
 
 - Un producto pesado por partes se suma dentro de su ciclo (o de la misma fecha, si no hay ciclo). "Recontar desde cero" reemplaza lo anterior sin borrarlo. La regla vive en `lib/inventory-count.ts` y la usan tablero, estadísticas, reportes y panel diario.

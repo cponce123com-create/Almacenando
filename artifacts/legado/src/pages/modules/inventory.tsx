@@ -1,4 +1,5 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
+import { flushSync } from 'react-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { useAuth } from '@/hooks/use-auth';
@@ -13,14 +14,15 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { ClipboardList, Plus, Trash2, Loader2, AlertCircle, TrendingUp, TrendingDown, Minus, Camera, Eye, Box, X, MapPin, Upload, Download, FileSpreadsheet, Search, Pencil } from 'lucide-react';
+import { ClipboardList, Plus, Trash2, Loader2, AlertCircle, TrendingUp, TrendingDown, Minus, Camera, Eye, Box, X, MapPin, Upload, Download, FileSpreadsheet, Search, Pencil, ScanLine, Copy, ChevronDown, CheckCircle2 } from 'lucide-react';
 
 import {
   WAREHOUSES, NUM_BOXES, EMPTY_PRODUCTS, EMPTY_BALANCES, today, emptyBoxes, newBox, newRequestId, sinMovimiento, apiJson, apiForm,
-  TARE_PRESETS, getAutoTare, calcNetWeight,
-  ProductCombobox, BarcodeScanner, PhotoViewer, CoverageStats, BoxesDialog, ConteoPrevio,
+  TARE_PRESETS, COLORANT_TARE, isColorantCode, calcNetWeight,
+  BarcodeScanner, PhotoViewer, CoverageStats, BoxesDialog, ConteoPrevio,
   type CountMode, type ProductCount, type Product, type InventoryRecord, type InventoryStats, type BalanceRecord, type BoxEntry,
 } from './inventory-partials';
+import { LocationPicker, ProductPicker, type CountContext } from './inventory-pickers';
 
 const MAX_BOXES = 50;
 const DRAFT_KEY = "inventory_draft";
@@ -35,6 +37,15 @@ interface CountForm {
 const emptyForm = (): CountForm => ({ productId: "", recordDate: today(), previousBalance: "", location: "", locationId: "", responsible: "", missingLabel: false, notes: "" });
 /** Solo se reintenta si no hubo respuesta; un rechazo del servidor no cambia por insistir. */
 const retryNetworkOnly = (failures: number, error: Error) => failures < 2 && error instanceof TypeError;
+/**
+ * Lleva el cursor a un campo. Si ya existe, el salto es inmediato: con un salto
+ * tardío, "20 Enter 15.5" escrito rápido quedaría como 2015.5 en la misma caja.
+ */
+const focusField = (id: string) => {
+  const field = document.getElementById(id);
+  if (field) field.focus();
+  else setTimeout(() => document.getElementById(id)?.focus(), 0);
+};
 const boxTare = (box: BoxEntry) => box.tare === "otro" ? box.customTare ?? "" : box.tare;
 
 interface InventoryLocation {
@@ -100,6 +111,12 @@ export default function TomaDeInventarioPage() {
   const [confirmZero, setConfirmZero] = useState(false);
   // null = todavía no elige; se usa lo que corresponda según el ciclo.
   const [countMode, setCountMode] = useState<CountMode | null>(null);
+  const [showMore, setShowMore] = useState(false);
+  const [showBulk, setShowBulk] = useState(false);
+  const [bulkCount, setBulkCount] = useState("");
+  const [bulkWeight, setBulkWeight] = useState("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [lastSaved, setLastSaved] = useState<{ name: string; unit: string; count: number } | null>(null);
   const [boxes, setBoxes] = useState<BoxEntry[]>(emptyBoxes());
   const [boxPhotos, setBoxPhotos] = useState<(File | null)[]>(Array(NUM_BOXES).fill(null));
   const [boxPreviews, setBoxPreviews] = useState<(string | null)[]>(Array(NUM_BOXES).fill(null));
@@ -134,7 +151,7 @@ export default function TomaDeInventarioPage() {
   /** Actualiza el historial, las estadísticas y el tablero del ciclo. */
   const refreshCounts = () => {
     for (const key of [
-      "/api/inventory", "/api/inventory/stats", "/api/inventory/product-count", "/api/reports/summary", "/api/locations",
+      "/api/inventory", "/api/inventory/stats", "/api/inventory/product-count", "/api/inventory/count-context", "/api/reports/summary", "/api/locations",
       "active-cycle", "cycle-progress", "cycle-pending-progress", "inventory-live-progress",
     ]) void qc.invalidateQueries({ queryKey: [key] });
   };
@@ -180,14 +197,12 @@ export default function TomaDeInventarioPage() {
     }
   };
 
-  /** Elegir producto: aplica la tara de colorantes y empieza un envío nuevo. */
+  /** Elegir producto: empieza un envío nuevo y pasa al peso. */
   const selectProduct = (id: string) => {
     setField("productId", id);
     setCountMode(null);
     setRequestId(newRequestId());
-    const product = products.find(p => p.id === id);
-    const autoTare = product ? getAutoTare(product.code) : null;
-    if (!editRecordId && autoTare !== null) setBoxes(prev => prev.map(b => ({ ...b, tare: String(autoTare) })));
+    if (id) focusField("box-weight-0");
   };
 
   const clearDraft = () => { try { sessionStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ } };
@@ -199,11 +214,41 @@ export default function TomaDeInventarioPage() {
     setBoxes(prev => prev.map((b, idx) => idx === i ? { ...b, [key]: val } : b));
   };
 
+  // La primera caja sale sin tara; las siguientes repiten la que se eligió en la anterior.
+  const likeLastBox = (weight = ""): BoxEntry => {
+    const last = boxes[boxes.length - 1];
+    return { ...newBox(), weight, tare: last?.tare || "0", customTare: last?.customTare ?? "" };
+  };
+
   const addBox = () => {
-    const autoTare = productMap[form.productId] ? getAutoTare(productMap[form.productId]!.code) : null;
-    setBoxes(prev => [...prev, newBox(autoTare === null ? "" : String(autoTare))]);
+    setBoxes(prev => [...prev, likeLastBox()]);
     setBoxPhotos(prev => [...prev, null]);
     setBoxPreviews(prev => [...prev, null]);
+  };
+
+  /** Enter en un peso: siguiente caja; en la última vacía, al botón de guardar. */
+  const goToNextBox = (index: number) => {
+    if (!(Number(boxes[index]?.weight) > 0)) { if (!editRecordId) focusField("save-and-next"); return; }
+    if (index === boxes.length - 1) {
+      if (boxes.length >= MAX_BOXES) return;
+      flushSync(addBox); // la caja nueva tiene que existir antes de mover el cursor
+    }
+    focusField(`box-weight-${index + 1}`);
+  };
+
+  // ── Varias cajas iguales (20 sacos de 25 kg) ──────────────────────────────
+  const isBoxUsed = (box: BoxEntry, index: number) => Boolean(box.weight || box.lot.trim() || boxPreviews[index]);
+  const bulkRoom = MAX_BOXES - boxes.filter(isBoxUsed).length;
+  const canAddBulk = Number.isInteger(Number(bulkCount)) && Number(bulkCount) > 0 && Number(bulkCount) <= bulkRoom && Number(bulkWeight) > 0;
+  const addEqualBoxes = () => {
+    const added = Number(bulkCount);
+    const kept = boxes.map(isBoxUsed);
+    const keep = <T,>(list: T[]) => list.filter((_, index) => kept[index]);
+    setBoxes([...keep(boxes), ...Array.from({ length: added }, () => likeLastBox(bulkWeight))]);
+    setBoxPhotos([...keep(boxPhotos), ...Array<null>(added).fill(null)]);
+    setBoxPreviews([...keep(boxPreviews), ...Array<null>(added).fill(null)]);
+    fileRefs.forEach(ref => { if (ref.current) ref.current.value = ""; });
+    setBulkCount(""); setBulkWeight(""); setShowBulk(false);
   };
 
   const removeBox = (index: number) => {
@@ -236,7 +281,8 @@ export default function TomaDeInventarioPage() {
   const hasInvalidTare = boxes.some(box => {
     return Number(box.weight) > 0 && Number(boxTare(box) || "0") > Number(box.weight);
   });
-  const hasMeasuredBoxes = boxes.some(box => Number(box.weight) > 0);
+  const measuredBoxCount = boxes.filter(box => Number(box.weight) > 0).length;
+  const hasMeasuredBoxes = measuredBoxCount > 0;
   const isZeroCount = !editRecordId && confirmZero && !hasMeasuredBoxes;
   const unweighedBoxes = boxes.flatMap((box, i) => !(Number(box.weight) > 0) && (box.lot.trim() || boxPreviews[i]) ? [i + 1] : []);
   const displayedPhysicalCount = hasMeasuredBoxes ? totalPhysical
@@ -266,12 +312,20 @@ export default function TomaDeInventarioPage() {
     setConfirmZero(false);
     setCountMode(null);
     setMutationError(null);
+    setShowMore(false);
+    setShowBulk(false);
+    setBulkCount(""); setBulkWeight("");
+    setShowScanner(false);
     clearDraft();
     setBoxes(emptyBoxes());
     setBoxPhotos(Array(NUM_BOXES).fill(null));
     setBoxPreviews(Array(NUM_BOXES).fill(null));
     fileRefs.forEach(r => { if (r.current) r.current.value = ""; });
   };
+
+  const closeForm = () => { setConfirmDiscard(false); setShowForm(false); setLastSaved(null); resetForm(); };
+  /** Cerrar con pesos sin guardar pide confirmación. */
+  const requestClose = () => { if (!editRecordId && hasMeasuredBoxes) setConfirmDiscard(true); else closeForm(); };
 
   // Queries
   const { data: products = EMPTY_PRODUCTS } = useQuery<Product[]>({
@@ -288,7 +342,19 @@ export default function TomaDeInventarioPage() {
         ));
     },
   });
-  const locationOptions = useMemo(() => inventoryLocations.map(location => ({ id: location.id, label: inventoryLocationLabel(location), type: location.type })), [inventoryLocations]);
+  const locationOptions = useMemo(() => inventoryLocations.map(location => ({
+    id: location.id, label: inventoryLocationLabel(location), parentLocationId: location.parentLocationId,
+    zone: location.zone, rack: location.rack, shelf: location.shelf, position: location.position,
+  })), [inventoryLocations]);
+
+  // Avance del ciclo: ubicaciones y productos ya contados, también por otros usuarios.
+  const { data: countContext } = useQuery<CountContext>({
+    queryKey: ["/api/inventory/count-context", selectedWarehouse],
+    queryFn: () => apiJson(`/api/inventory/count-context?warehouse=${selectedWarehouse}`),
+    enabled: showForm,
+    staleTime: 0,
+    refetchInterval: showForm ? 30_000 : false,
+  });
 
   // Open the selected product directly when arriving from the Q1 inventory board.
   useEffect(() => {
@@ -358,6 +424,8 @@ export default function TomaDeInventarioPage() {
   }, [form.productId, products, balanceByCode, editRecordId]);
 
   const productMap = useMemo(() => Object.fromEntries(products.map(p => [p.id, p])), [products]);
+  const productUnit = productMap[form.productId]?.unit ?? "";
+  const isColorant = isColorantCode(productMap[form.productId]?.code ?? "");
   const filtered = useMemo(() => {
     let list = filterProduct === "all" ? records : records.filter(r => r.productId === filterProduct);
     if (showCurrentRoundOnly) {
@@ -414,7 +482,8 @@ export default function TomaDeInventarioPage() {
   // Mutation
   const [mutationError, setMutationError] = useState<string | null>(null);
   const createMutation = useMutation({
-    mutationFn: () => {
+    // El parámetro indica si se sigue contando en la misma ubicación.
+    mutationFn: (_countAnother: boolean) => {
       setMutationError(null);
       const fd = new FormData();
       fd.append("productId", form.productId);
@@ -437,12 +506,19 @@ export default function TomaDeInventarioPage() {
     },
     // Reintentar es seguro: el servidor reconoce requestId y no duplica.
     retry: retryNetworkOnly,
-    onSuccess: (saved: { photoWarnings?: number }) => {
+    onSuccess: (saved: { photoWarnings?: number; physicalCount: number }, countAnother) => {
       refreshCounts();
-      toast({ title: "Inventario guardado", description: "El registro de inventario fue guardado correctamente." });
       warnLostPhotos(saved);
-      setShowForm(false);
+      if (!countAnother) {
+        toast({ title: "Inventario guardado", description: "El registro de inventario fue guardado correctamente." });
+        closeForm();
+        return;
+      }
+      setLastSaved({ name: productMap[form.productId]?.name ?? "", unit: productUnit, count: Number(saved.physicalCount) });
+      const { recordDate, location, locationId } = form;
       resetForm();
+      setForm({ ...emptyForm(), recordDate, location, locationId });
+      focusField("count-product");
     },
     onError: (e: Error) => {
       const message = e instanceof TypeError ? "No hay conexión con el servidor. Tu conteo sigue aquí: vuelve a presionar Guardar cuando tengas señal." : e.message;
@@ -519,7 +595,7 @@ export default function TomaDeInventarioPage() {
       const box = existingBoxes[index];
       return {
         weight: box?.weight ?? "",
-        tare: box?.tare && !TARE_PRESETS.some(preset => preset.value === box.tare) ? "otro" : box?.tare ?? "",
+        tare: box?.tare && !TARE_PRESETS.some(preset => preset.value === box.tare) ? "otro" : box?.tare ?? "0",
         customTare: box?.tare && !TARE_PRESETS.some(preset => preset.value === box.tare) ? box.tare : "",
         netWeight: "0.000",
         lot: box?.lot ?? "",
@@ -530,6 +606,7 @@ export default function TomaDeInventarioPage() {
     setBoxPreviews(Array.from({ length: boxCount }, (_, index) => existingBoxes[index]?.photoUrl ?? null));
     fileRefs.forEach(ref => { if (ref.current) ref.current.value = ""; });
     setMutationError(null);
+    setLastSaved(null);
     setShowForm(true);
   };
 
@@ -835,31 +912,63 @@ export default function TomaDeInventarioPage() {
         </div>
 
         {/* ── Formulario de registro / edición ── */}
-        <Dialog open={showForm} onOpenChange={v => { setShowForm(v); if (!v) resetForm(); }}>
-          <DialogContent className="w-full sm:max-w-2xl h-full sm:h-auto sm:max-h-[90vh] max-sm:!rounded-none max-sm:!m-0 max-sm:!p-3 max-sm:!pb-20 overflow-y-auto">
-            <DialogHeader>
-              <DialogTitle className="flex items-center gap-2">
-                <ClipboardList className="w-5 h-5 text-emerald-600" /> {editRecordId ? "Editar Registro de Conteo" : "Nuevo Registro de Inventario"}
-                <span className="ml-auto text-xs font-normal text-slate-400 bg-slate-100 rounded-full px-2 py-0.5">{selectedWarehouse}</span>
+        <Dialog open={showForm} onOpenChange={open => { if (!open) requestClose(); }}>
+          <DialogContent
+            className="grid-rows-[auto_1fr_auto] gap-0 overflow-y-auto p-0 max-sm:h-[100dvh] max-sm:!rounded-none sm:max-h-[92vh] sm:max-w-2xl"
+            onOpenAutoFocus={event => { event.preventDefault(); (event.currentTarget as HTMLElement | null)?.focus(); }}
+            // Un toque fuera de la ventana no debe borrar un conteo a medias.
+            onInteractOutside={event => event.preventDefault()}
+            onEscapeKeyDown={event => { if (document.querySelector("[data-picker-open]")) event.preventDefault(); }}
+          >
+            <DialogHeader className="space-y-1 border-b border-slate-100 px-4 py-3 pr-12 text-left sm:px-6">
+              <DialogTitle className="flex items-center gap-2 text-base sm:text-lg">
+                <ClipboardList className="h-5 w-5 shrink-0 text-emerald-600" /> {editRecordId ? "Editar Registro de Conteo" : "Nuevo Registro de Inventario"}
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-500">{selectedWarehouse}</span>
               </DialogTitle>
+              {!editRecordId && countContext && (
+                <p className="text-xs text-slate-500">
+                  {countContext.cycle
+                    ? `${countContext.cycle.name}: ${countContext.cycle.countedProducts} de ${countContext.cycle.totalProducts} productos contados`
+                    : "Sin ciclo activo: el conteo se guarda por fecha."}
+                </p>
+              )}
             </DialogHeader>
 
-            <div className="space-y-5">
+            <div className="space-y-4 px-4 py-4 sm:px-6">
+              {lastSaved && (
+                <p role="status" className="flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                  <span>Guardado: <strong>{lastSaved.name}</strong>, <span className="font-mono">{lastSaved.count.toFixed(3)} {lastSaved.unit}</span></span>
+                </p>
+              )}
 
-              {/* Scanner toggle */}
-              <div className="flex items-center justify-between">
-                <Label className="flex items-center gap-2">
-                  <Camera className="w-4 h-4 text-emerald-600" /> Escanear
+              {/* 1. Dónde */}
+              <div className="space-y-1.5">
+                <Label htmlFor="count-location" className="flex items-center gap-2">
+                  <MapPin className="h-4 w-4 text-emerald-600" /> Ubicación
                 </Label>
-                <Button
-                  type="button"
-                  variant={showScanner ? "default" : "outline"}
-                  size="sm"
-                  className="h-8 text-xs gap-1.5"
-                  onClick={() => setShowScanner(v => !v)}
-                >
-                  {showScanner ? "Ocultar escáner" : "Abrir escáner"}
-                </Button>
+                <LocationPicker options={locationOptions} context={countContext} locationId={form.locationId} location={form.location}
+                  editing={Boolean(editRecordId)} busy={Boolean(form.productId)}
+                  onChange={value => {
+                    setForm(current => ({ ...current, ...value }));
+                    if (value.location && !form.productId) focusField("count-product");
+                  }} />
+                {locationsLoading && <p className="text-xs text-slate-500">Cargando ubicaciones…</p>}
+                {locationsError && <p className="text-xs text-amber-700">No se pudo cargar el catálogo; puedes escribir la ubicación.</p>}
+              </div>
+
+              {/* 2. Qué */}
+              <div className="space-y-1.5">
+                <Label htmlFor="count-product">Producto <span className="text-red-500">*</span></Label>
+                <div className="flex gap-2">
+                  <div className="min-w-0 flex-1">
+                    <ProductPicker products={products} value={form.productId} onChange={selectProduct} context={countContext} />
+                  </div>
+                  <Button type="button" variant={showScanner ? "default" : "outline"} className="h-11 w-11 shrink-0 p-0"
+                    aria-label={showScanner ? "Ocultar escáner" : "Escanear código"} title="Escanear código" onClick={() => setShowScanner(v => !v)}>
+                    <ScanLine className="h-5 w-5" />
+                  </Button>
+                </div>
               </div>
               {showScanner && (
                 <BarcodeScanner
@@ -869,300 +978,255 @@ export default function TomaDeInventarioPage() {
                 />
               )}
 
-              {/* Producto + fecha */}
-              <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-4 items-end">
-                <div className="space-y-1.5">
-                  <Label>Producto <span className="text-red-500">*</span></Label>
-                  <ProductCombobox products={products} value={form.productId} onChange={selectProduct} />
-                </div>
-                <div className="space-y-1.5">
-                  <Label>Fecha</Label>
-                  <Input type="date" value={form.recordDate} onChange={e => setField("recordDate", e.target.value)} className="w-40" />
-                </div>
-              </div>
-
               {/* Saldo en sistema (auto-cargado) */}
               {form.productId && (() => {
                 const product = productMap[form.productId];
                 const balance = product ? balanceByCode[`${product.warehouse}::${product.type ?? ""}::${product.code}`] : undefined;
                 const uc = balance?.ultimoConsumo ?? null;
                 const sm = sinMovimiento(uc);
+                const oldBalance = !editRecordId && productCount?.balanceDate && productCount.balanceDate < today();
                 return (
-                  <div className="rounded-lg border border-slate-100 overflow-hidden">
-                    <div className="bg-slate-50 px-4 py-3 flex items-center justify-between">
-                      <div>
-                        <p className="text-xs font-semibold text-slate-500">
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="text-xs text-slate-500">
+                        <p className="font-semibold text-slate-600">
                           Saldo en sistema{!editRecordId && productCount?.balanceDate ? ` al ${productCount.balanceDate}` : ""}
                         </p>
-                        <p className="text-xs text-slate-400 mt-0.5">
-                          {product?.unit ?? ""}
-                          {form.previousBalance ? "" : " · Sin saldo registrado: se comparará contra 0"}
-                        </p>
-                        {!editRecordId && productCount?.balanceDate && productCount.balanceDate < today() && (
-                          <p className="mt-1 text-xs font-medium text-amber-700">Este saldo no es de hoy. Actualiza NOW antes de contar para que la diferencia sea real.</p>
-                        )}
+                        <p>{uc ? `Último consumo: ${uc}` : "Sin consumo registrado"}{sm.label !== "—" && ` · ${sm.label} sin movimiento`}</p>
                       </div>
-                      {editRecordId && canDelete ? <Input type="number" step="0.001" value={form.previousBalance} onChange={e => setField("previousBalance", e.target.value)} className="w-36 text-right font-mono text-lg font-bold" aria-label="Saldo sistema usado" /> : <span className="text-2xl font-bold text-slate-800 font-mono">
-                        {form.previousBalance ? parseFloat(form.previousBalance).toFixed(2) : <span className="text-slate-300">—</span>}
-                      </span>}
+                      {editRecordId && canDelete
+                        ? <Input type="number" step="0.001" value={form.previousBalance} onChange={e => setField("previousBalance", e.target.value)} className="w-36 text-right font-mono text-lg font-bold" aria-label="Saldo sistema usado" />
+                        : <span className="shrink-0 font-mono text-xl font-bold text-slate-800">
+                          {form.previousBalance ? parseFloat(form.previousBalance).toFixed(2) : <span className="text-slate-300">—</span>}
+                          <span className="ml-1 text-xs font-normal text-slate-500">{product?.unit}</span>
+                        </span>}
                     </div>
-                    <div className={`px-4 py-2.5 flex items-center justify-between border-t border-slate-100 ${sm.bg}`}>
-                      <div>
-                        <p className="text-xs font-semibold text-slate-500">Tiempo sin movimiento</p>
-                        {uc && <p className="text-xs text-slate-400 mt-0.5">Último: {uc}</p>}
-                      </div>
-                      <span className={`text-sm font-bold px-3 py-1 rounded-full ${sm.pill}`}>
-                        {sm.label === "—" ? "Sin datos" : sm.label}
-                      </span>
-                    </div>
+                    {!form.previousBalance && <p className="mt-1 text-xs text-slate-500">Sin saldo registrado: se comparará contra 0.</p>}
+                    {oldBalance && <p className="mt-1 text-xs font-medium text-amber-700">Este saldo no es de hoy. Actualiza NOW antes de contar para que la diferencia sea real.</p>}
                   </div>
                 );
               })()}
 
-              {editRecordId && !boxes.some(box => Number(box.weight) > 0) && <div className="space-y-1.5">
+              {/* Lo ya contado en este ciclo: sumar o recontar */}
+              {hasPreviousParts && productCount && (
+                <ConteoPrevio data={productCount} unit={productUnit} mode={effectiveMode} onModeChange={setCountMode} />
+              )}
+
+              {editRecordId && !hasMeasuredBoxes && <div className="space-y-1.5">
                 <Label htmlFor="manual-physical-count">Conteo físico manual</Label>
                 <Input id="manual-physical-count" type="number" min="0" step="0.001" value={manualPhysicalCount} onChange={e => setManualPhysicalCount(e.target.value)} placeholder="Peso o cantidad física" />
               </div>}
 
-              {/* Lo ya contado en este ciclo: sumar o recontar */}
-              {hasPreviousParts && productCount && (
-                <ConteoPrevio data={productCount} unit={productMap[form.productId]?.unit ?? ""} mode={effectiveMode} onModeChange={setCountMode} />
-              )}
-
-              {/* Ubicación configurada en el catálogo del almacén */}
-              <div className="space-y-1.5">
-                <Label className="flex items-center gap-2">
-                  <MapPin className="w-4 h-4 text-emerald-600" /> Ubicación
-                </Label>
-                <select
-                  aria-label="Elegir zona o ubicación del almacén"
-                  value={form.locationId || (form.location ? "manual" : "")}
-                  onChange={event => {
-                    const id = event.target.value;
-                    if (id === "manual") setForm(current => ({ ...current, locationId: "" }));
-                    else {
-                      const option = locationOptions.find(item => item.id === id);
-                      setForm(current => ({ ...current, locationId: id, location: option?.label ?? "" }));
-                    }
-                  }}
-                  className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="">Seleccionar zona o ubicación…</option>
-                  {(["zone", "rack", "shelf", "position", "pallet", "warehouse"] as const).map(type => {
-                    const group = locationOptions.filter(option => option.type === type);
-                    const labels = { zone: "Zonas", rack: "Racks", shelf: "Niveles", position: "Ubicaciones", pallet: "Pallets", warehouse: "Almacenes" };
-                    return group.length ? <optgroup key={type} label={labels[type]}>
-                      {group.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-                    </optgroup> : null;
-                  })}
-                  <option value="manual">Otra ubicación (escribir manualmente)</option>
-                </select>
-                {form.locationId
-                  ? <p className="text-xs text-slate-500">Ubicación vinculada al catálogo de {selectedWarehouse}.</p>
-                  : <>
-                    {locationsLoading && <p className="text-xs text-slate-500">Cargando zonas y ubicaciones…</p>}
-                    {locationsError && <p className="text-xs text-amber-700">No se pudo cargar el catálogo; puedes escribir la ubicación manualmente.</p>}
-                    <Input
-                      placeholder="Ubicación manual (ej. Rack 1 / Nivel B / Lata 2)"
-                      value={form.location}
-                      onChange={event => setForm(current => ({ ...current, location: event.target.value, locationId: "" }))}
-                      className="text-sm"
-                    />
-                  </>}
-              </div>
-
-              {/* Tabla de cajas */}
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <Label className="flex items-center gap-2">
-                    <Box className="w-4 h-4 text-emerald-600" /> Cajas / Lotes
-                  </Label>
-                  <span className="text-xs text-slate-400">Peso · Lote o Observación · Foto</span>
+              {/* 3. Cuánto */}
+              <section aria-labelledby="boxes-title">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <h3 id="boxes-title" className="flex items-center gap-2 text-sm font-medium">
+                    <Box className="h-4 w-4 text-emerald-600" /> Cajas y lotes
+                  </h3>
+                  {isColorant && !boxes.every(box => boxTare(box) === String(COLORANT_TARE)) && (
+                    <Button type="button" size="sm" variant="outline" className="h-8 text-xs" onClick={() => setBoxes(prev => prev.map(b => ({ ...b, tare: String(COLORANT_TARE), customTare: "" })))}>
+                      Colorante: aplicar tara de {COLORANT_TARE} kg
+                    </Button>
+                  )}
                 </div>
-                <div className="mb-2 flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
-                  <span className="text-xs text-slate-600">{editRecordId ? "Puedes corregir, agregar o quitar cajas y lotes de este conteo." : `Agrega una fila por caja (hasta ${MAX_BOXES}). Las primeras 5 admiten foto.`}</span>
-                  <Button type="button" size="sm" variant="outline" onClick={addBox} disabled={boxes.length >= MAX_BOXES}><Plus className="mr-1 h-3.5 w-3.5" />Agregar caja</Button>
-                </div>
-                <div className="border border-slate-200 rounded-xl overflow-hidden">
-                  {/* Header */}
-                  <div className="grid grid-cols-[3rem_1fr_min-content_3.5rem] gap-1 bg-slate-50 border-b border-slate-200 px-2 sm:px-4 py-2">
-                    <span className="text-xs font-semibold text-slate-400">#</span>
-                    <span className="text-xs font-semibold text-slate-500">Peso · Tara</span>
-                    <span className="text-xs font-semibold text-slate-500">Lote</span>
-                    <span className="text-xs font-semibold text-slate-500 text-center">Foto</span>
-                  </div>
-                  {boxes.map((box, i) => (
-                    <div key={i} className="grid grid-cols-[3rem_1fr_min-content_3.5rem] gap-1 items-start px-2 sm:px-4 py-2.5 border-b border-slate-100 last:border-0">
-                      <span className="flex items-center gap-1 text-xs font-bold text-slate-400 pt-2">{i + 1}{boxes.length > 1 && <button type="button" className="text-slate-300 hover:text-red-600" aria-label={`Quitar caja ${i + 1}`} onClick={() => removeBox(i)}><X className="h-3 w-3" /></button>}</span>
-                      <div className="space-y-1">
-                        <Input
-                          type="number"
-                          step="0.001"
-                          min="0"
-                          placeholder="0.00"
-                          value={box.weight}
-                          onChange={e => updateBox(i, "weight", e.target.value)}
-                          className="h-8 text-sm"
-                        />
-                        <div className="flex items-center gap-1">
-                          <select value={box.tare || ""} onChange={e => updateBox(i, "tare", e.target.value)} className="h-7 text-[11px] rounded-md border border-input bg-background px-1.5 py-0 w-full">
-                            <option value="">Tara</option>{TARE_PRESETS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+                <div className="overflow-hidden rounded-xl border border-slate-200">
+                  {boxes.map((box, i) => {
+                    const tare = Number(boxTare(box) || "0");
+                    const tooHeavy = Number(box.weight) > 0 && tare > Number(box.weight);
+                    return (
+                      <div key={i} className="border-b border-slate-100 px-3 py-2.5 last:border-0">
+                        <div className="flex items-center gap-2">
+                          <span className="w-5 shrink-0 text-center text-xs font-bold text-slate-400">{i + 1}</span>
+                          <Input
+                            id={`box-weight-${i}`}
+                            type="number" inputMode="decimal" enterKeyHint="next" step="0.001" min="0"
+                            placeholder="0.00"
+                            aria-label={`Peso de la caja ${i + 1}`}
+                            value={box.weight}
+                            onChange={e => updateBox(i, "weight", e.target.value)}
+                            onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); goToNextBox(i); } }}
+                            className="h-11 min-w-0 flex-1 font-mono text-base"
+                          />
+                          <select
+                            aria-label={`Tara de la caja ${i + 1}`}
+                            value={box.tare || "0"}
+                            onChange={e => updateBox(i, "tare", e.target.value)}
+                            className={`h-11 w-28 shrink-0 rounded-md border px-2 text-sm ${tare > 0 || box.tare === "otro" ? "border-amber-400 bg-amber-50 font-medium text-amber-900" : "border-input bg-background text-slate-600"}`}
+                          >
+                            {TARE_PRESETS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
                           </select>
-                          {box.tare === "otro" && <Input type="number" step="0.1" min="0" placeholder="Tara manual (kg)" value={box.customTare ?? ""} onChange={e => updateBox(i, "customTare", e.target.value)} className="h-7 text-xs" />}
-                          {box.weight && (box.tare || box.customTare) && <span className="text-[10px] text-emerald-600 font-medium whitespace-nowrap">Neto: {calcNetWeight(box.weight, box.tare === "otro" ? box.customTare ?? "" : box.tare)}</span>}
-                          {Number(box.weight) > 0 && Number(box.tare === "otro" ? box.customTare ?? "0" : box.tare || "0") > Number(box.weight) && <span className="text-[10px] font-medium text-red-600">La tara supera el peso bruto.</span>}
+                          {i < fileRefs.length && <input
+                            ref={fileRefs[i]}
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            className="hidden"
+                            onChange={e => handleBoxPhoto(i, e)}
+                          />}
+                          {i < fileRefs.length && !boxPreviews[i] && (
+                            <button type="button" aria-label={`Tomar foto de la caja ${i + 1}`} onClick={() => fileRefs[i]?.current?.click()}
+                              className="flex h-11 w-10 shrink-0 items-center justify-center rounded-md border border-dashed border-slate-300 text-slate-400 hover:border-emerald-400 hover:text-emerald-600">
+                              <Camera className="h-4 w-4" />
+                            </button>
+                          )}
+                          {boxPreviews[i] && (
+                            <button type="button" aria-label={`Ver foto de la caja ${i + 1}`} onClick={() => setViewPhoto(boxPreviews[i]!)}
+                              className="h-11 w-10 shrink-0 overflow-hidden rounded-md border border-slate-200">
+                              <img src={photoSrc(boxPreviews[i]!, 200)} alt="" className="h-full w-full object-cover" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-7">
+                          <Input type="text" placeholder="Lote (opcional)" aria-label={`Lote de la caja ${i + 1}`} value={box.lot} maxLength={120}
+                            onChange={e => updateBox(i, "lot", e.target.value)} className="h-9 w-36 flex-1 text-sm sm:max-w-52" />
+                          {box.tare === "otro" && <Input type="number" inputMode="decimal" step="0.1" min="0" placeholder="Tara (kg)" aria-label={`Tara manual de la caja ${i + 1}`} value={box.customTare ?? ""} onChange={e => updateBox(i, "customTare", e.target.value)} className="h-9 w-24 text-sm" />}
+                          {Number(box.weight) > 0 && tare > 0 && !tooHeavy && <span className="text-xs font-medium text-emerald-700">Neto {calcNetWeight(box.weight, boxTare(box))}</span>}
+                          {tooHeavy && <span className="text-xs font-medium text-red-600">La tara supera el peso bruto.</span>}
+                          <span className="ml-auto flex">
+                            {boxPreviews[i] && <button type="button" onClick={() => clearBoxPhoto(i)} className="px-2 py-1.5 text-xs text-slate-500 hover:text-red-600">Quitar foto</button>}
+                            {boxes.length > 1 && <button type="button" aria-label={`Quitar caja ${i + 1}`} onClick={() => removeBox(i)} className="px-2 py-1.5 text-slate-400 hover:text-red-600"><Trash2 className="h-4 w-4" /></button>}
+                          </span>
                         </div>
                       </div>
-                      <div className="flex flex-col items-start gap-0.5">
-                        <label className="flex items-center gap-1 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={!!box.lot}
-                            onChange={e => {
-                              if (!e.target.checked) updateBox(i, "lot", "");
-                              else updateBox(i, "lot", " ");
-                            }}
-                            className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                          />
-                          <span className="text-[10px] text-slate-500 font-medium">Lote</span>
-                        </label>
-                        {box.lot && (
-                          <Input
-                            type="text"
-                            placeholder="Número de lote..."
-                            value={box.lot === " " ? "" : box.lot}
-                            onChange={e => updateBox(i, "lot", e.target.value)}
-                            className="h-7 text-[11px] w-16 sm:w-24"
-                          />
-                        )}
-                      </div>
-                      <div className="flex items-center justify-center">
-                        {i < fileRefs.length && <input
-                          ref={fileRefs[i]}
-                          type="file"
-                          accept="image/*"
-                          capture="environment"
-                          className="hidden"
-                          onChange={e => handleBoxPhoto(i, e)}
-                        />}
-                        {boxPreviews[i] ? (
-                          <div className="relative group">
-                            <button
-                              type="button"
-                              onClick={() => setViewPhoto(boxPreviews[i]!)}
-                              className="w-9 h-9 rounded-lg overflow-hidden border border-slate-200">
-                              <img src={photoSrc(boxPreviews[i]!, 200)} alt="preview" className="w-full h-full object-cover" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => clearBoxPhoto(i)}
-                              className="absolute -top-1 -right-1 w-4 h-4 bg-red-500 text-white rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                              <X className="w-2.5 h-2.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          i < fileRefs.length ? <button
-                            type="button"
-                            onClick={() => fileRefs[i]?.current?.click()}
-                            className="w-9 h-9 border border-dashed border-slate-200 rounded-lg flex items-center justify-center text-slate-300 hover:border-emerald-400 hover:text-emerald-500 transition-colors">
-                            <Camera className="w-4 h-4" />
-                          </button> : <span className="text-xs text-slate-300">—</span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <Button type="button" variant="outline" className="h-11" disabled={boxes.length >= MAX_BOXES}
+                    onClick={() => { flushSync(addBox); focusField(`box-weight-${boxes.length}`); }}>
+                    <Plus className="mr-1 h-4 w-4" />Agregar caja
+                  </Button>
+                  <Button type="button" variant="outline" className="h-11" aria-expanded={showBulk} disabled={boxes.length >= MAX_BOXES}
+                    onClick={() => { setShowBulk(v => !v); if (!showBulk) focusField("bulk-count"); }}>
+                    <Copy className="mr-1.5 h-4 w-4" />Varias iguales
+                  </Button>
+                </div>
+                {showBulk && (
+                  <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-3"
+                    onKeyDown={e => { if (e.key === "Enter" && canAddBulk) { e.preventDefault(); addEqualBoxes(); } }}>
+                    <div className="flex items-end gap-2">
+                      <div className="flex-1 space-y-1">
+                        <Label htmlFor="bulk-count" className="text-xs">Cantidad</Label>
+                        <Input id="bulk-count" type="number" inputMode="numeric" min="1" max={bulkRoom} step="1" value={bulkCount} onChange={e => setBulkCount(e.target.value)} placeholder="20" className="h-11 bg-white font-mono" />
+                      </div>
+                      <span className="pb-3 text-slate-400">×</span>
+                      <div className="flex-1 space-y-1">
+                        <Label htmlFor="bulk-weight" className="text-xs">Peso de cada una</Label>
+                        <Input id="bulk-weight" type="number" inputMode="decimal" min="0" step="0.001" value={bulkWeight} onChange={e => setBulkWeight(e.target.value)} placeholder="25" className="h-11 bg-white font-mono" />
+                      </div>
+                      <Button type="button" className="h-11" disabled={!canAddBulk} onClick={addEqualBoxes}>Agregar</Button>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-500">
+                      {Number(bulkCount) > bulkRoom ? <span className="font-medium text-red-600">Caben {bulkRoom} más: el máximo es {MAX_BOXES} cajas por registro.</span>
+                        : Number(boxTare(boxes[boxes.length - 1]!) || "0") > 0 ? `Con tara de ${boxTare(boxes[boxes.length - 1]!)} kg cada una, como la última caja.`
+                        : "Sin tara, como la última caja."}
+                    </p>
+                  </div>
+                )}
+                {unweighedBoxes.length > 0 && (
+                  <p className="mt-2 text-xs font-medium text-amber-700">
+                    {unweighedBoxes.length === 1 ? `La caja ${unweighedBoxes[0]} no tiene peso y no se sumará.` : `Las cajas ${unweighedBoxes.join(", ")} no tienen peso y no se sumarán.`}
+                  </p>
+                )}
+              </section>
+
+              <div className="flex flex-wrap gap-x-6 gap-y-1">
+                {!editRecordId && !hasMeasuredBoxes && (
+                  <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+                    <input type="checkbox" checked={confirmZero} onChange={e => setConfirmZero(e.target.checked)} className="h-5 w-5 rounded border-slate-300" />
+                    <span><strong>Sin stock</strong> (registrar 0)</span>
+                  </label>
+                )}
+                <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+                  <input type="checkbox" checked={form.missingLabel} onChange={e => setField("missingLabel", e.target.checked)} className="h-5 w-5 rounded border-slate-300" />
+                  Falta etiqueta al producto
+                </label>
               </div>
 
-              {!editRecordId && !hasMeasuredBoxes && (
-                <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-slate-200 px-4 py-3">
-                  <input type="checkbox" checked={confirmZero} onChange={e => setConfirmZero(e.target.checked)} className="h-5 w-5 rounded border-slate-300" />
-                  <span className="text-sm text-slate-700"><strong>Sin stock</strong>: revisé y no hay producto (se registra 0).</span>
-                </label>
+              {/* Lo que casi nunca cambia */}
+              {!editRecordId && (
+                <button type="button" aria-expanded={showMore} onClick={() => setShowMore(v => !v)} className="flex min-h-11 w-full items-center justify-between gap-2 border-t border-slate-100 pt-2 text-left text-sm text-slate-600">
+                  <span>
+                    Fecha y observaciones
+                    <span className={`block text-xs ${form.recordDate === today() ? "text-slate-400" : "font-medium text-amber-700"}`}>
+                      {form.recordDate === today() ? "Hoy" : form.recordDate}{form.notes.trim() ? " · con observaciones" : ""}
+                    </span>
+                  </span>
+                  <ChevronDown className={`h-4 w-4 shrink-0 transition-transform ${showMore ? "rotate-180" : ""}`} />
+                </button>
               )}
-              {unweighedBoxes.length > 0 && (
-                <p className="text-xs font-medium text-amber-700">
-                  {unweighedBoxes.length === 1 ? `La caja ${unweighedBoxes[0]} no tiene peso y no se sumará.` : `Las cajas ${unweighedBoxes.join(", ")} no tienen peso y no se sumarán.`}
+              {(showMore || editRecordId) && (
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="count-date">Fecha</Label>
+                    <Input id="count-date" type="date" value={form.recordDate} onChange={e => setField("recordDate", e.target.value)} className="w-44" />
+                  </div>
+                  {editRecordId && <div className="space-y-1.5"><Label htmlFor="inventory-responsible">Responsable del conteo</Label><Input id="inventory-responsible" value={form.responsible} onChange={e => setField("responsible", e.target.value)} maxLength={120} placeholder="Nombre del responsable" /></div>}
+                  <div className="space-y-1.5">
+                    <Label htmlFor="count-notes">Observaciones generales</Label>
+                    <Textarea id="count-notes" placeholder="Observaciones adicionales del conteo..." value={form.notes} onChange={e => setField("notes", e.target.value)} rows={2} className="resize-none" />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Total y guardar: siempre a la vista */}
+            <div className="sticky bottom-0 z-10 space-y-2.5 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+              {mutationError && (
+                <p role="alert" className="flex items-start gap-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /> {mutationError}
                 </p>
               )}
-
-              {/* Total y diferencia */}
               {displayedPhysicalCount !== null && (
-                <div className={`rounded-lg p-3 flex items-center justify-between border ${
-                  difference === null ? "bg-slate-50 border-slate-100"
-                  : Math.abs(difference) < 0.01 ? "bg-emerald-50 border-emerald-100"
-                  : difference > 0 ? "bg-blue-50 border-blue-100"
-                  : "bg-red-50 border-red-100"
-                }`}>
-                  <div>
-                    <p className="text-xs font-semibold text-slate-600">
-                      Total físico: <span className="font-mono text-slate-900">{displayedPhysicalCount.toFixed(3)} {productMap[form.productId]?.unit ?? ""}</span>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="text-xs text-slate-500">
+                    <p className="font-mono text-lg font-bold leading-tight text-slate-900">{displayedPhysicalCount.toFixed(3)} {productUnit}</p>
+                    <p>
+                      {measuredBoxCount > 0 && `${measuredBoxCount} ${measuredBoxCount === 1 ? "caja" : "cajas"}`}
+                      {alreadyCounted > 0 && ` · total del producto ${productTotal!.toFixed(3)}`}
                     </p>
-                    {alreadyCounted > 0 && (
-                      <p className="text-xs font-semibold text-slate-600">
-                        Total del producto: <span className="font-mono text-slate-900">{productTotal!.toFixed(3)}</span>
-                        <span className="font-normal text-slate-500"> ({alreadyCounted.toFixed(3)} ya contado)</span>
-                      </p>
-                    )}
-                    {difference !== null && (
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        {Math.abs(difference) < 0.01
-                          ? "El físico coincide con el sistema ✓"
-                          : difference > 0
-                          ? "Hay más producto del que indica el sistema"
-                          : "Falta producto respecto al sistema"}
-                      </p>
-                    )}
                   </div>
-                  {difference !== null && (
-                    <span className={`text-xl font-bold font-mono ${
-                      Math.abs(difference) < 0.01 ? "text-emerald-700"
-                      : difference > 0 ? "text-blue-700"
-                      : "text-red-600"
-                    }`}>
-                      {difference > 0 ? "+" : ""}{difference.toFixed(3)}
-                    </span>
+                  {difference !== null && form.productId && (
+                    <div className={`text-right ${Math.abs(difference) < 0.01 ? "text-emerald-700" : difference > 0 ? "text-blue-700" : "text-red-600"}`}>
+                      <p className="font-mono text-lg font-bold leading-tight">{difference > 0 ? "+" : ""}{difference.toFixed(3)}</p>
+                      <p className="text-xs">{Math.abs(difference) < 0.01 ? "Coincide con el sistema" : difference > 0 ? "Sobra según el sistema" : "Falta según el sistema"}</p>
+                    </div>
                   )}
                 </div>
               )}
-
-              {/* Observaciones generales */}
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 mb-4"> <input type="checkbox" id="missingLabel" checked={form.missingLabel || false} onChange={e => setField("missingLabel", e.target.checked)} className="h-5 w-5 rounded border-amber-300 text-amber-600 focus:ring-amber-500" /> <label htmlFor="missingLabel" className="text-sm font-medium text-amber-800 cursor-pointer select-none"> Falta etiqueta al producto </label> </div>
-                {editRecordId && <><Label htmlFor="inventory-responsible">Responsable del conteo</Label><Input id="inventory-responsible" value={form.responsible} onChange={e => setField("responsible", e.target.value)} maxLength={120} placeholder="Nombre del responsable" /></>}
-                <Label>Observaciones generales</Label>
-                <Textarea
-                  placeholder="Observaciones adicionales del conteo..."
-                  value={form.notes}
-                  onChange={e => setField("notes", e.target.value)}
-                  rows={2}
-                  className="resize-none"
-                />
+              <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                <Button type="button" variant="ghost" className="h-11 max-sm:order-3 max-sm:h-9 max-sm:w-full" onClick={requestClose}>Cancelar</Button>
+                {editRecordId ? (
+                  <Button onClick={() => editMutation.mutate()} disabled={editMutation.isPending || !canEditSubmit} className="h-11 bg-emerald-600 hover:bg-emerald-700 max-sm:flex-1">
+                    {editMutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Guardar cambios
+                  </Button>
+                ) : (
+                  <>
+                    <Button variant="outline" onClick={() => createMutation.mutate(false)} disabled={createMutation.isPending || !canSubmit} className="h-11 max-sm:order-2 max-sm:px-3">
+                      Guardar y cerrar
+                    </Button>
+                    <Button id="save-and-next" onClick={() => createMutation.mutate(true)} disabled={createMutation.isPending || !canSubmit} className="h-11 bg-emerald-600 hover:bg-emerald-700 max-sm:order-1 max-sm:flex-1 max-sm:px-3">
+                      {createMutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Guardar y contar otro
+                    </Button>
+                  </>
+                )}
               </div>
-
             </div>
-
-            {mutationError && (
-              <p role="alert" className="mt-4 flex items-start gap-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /> {mutationError}
-              </p>
-            )}
-
-            <DialogFooter className="mt-4">
-              <Button type="button" variant="outline" onClick={() => { setShowForm(false); resetForm(); }}>
-                Cancelar
-              </Button>
-              <Button
-                onClick={() => editRecordId ? editMutation.mutate() : createMutation.mutate()}
-                disabled={editRecordId ? editMutation.isPending || !canEditSubmit : createMutation.isPending || !canSubmit}
-                className="bg-emerald-600 hover:bg-emerald-700"
-              >
-                {(editRecordId ? editMutation.isPending : createMutation.isPending) && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-                {editRecordId ? "Guardar cambios" : "Guardar Registro"}
-              </Button>
-            </DialogFooter>
           </DialogContent>
         </Dialog>
+
+        <AlertDialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>¿Descartar este conteo?</AlertDialogTitle>
+              <AlertDialogDescription>Ya ingresaste {totalPhysical.toFixed(3)} {productUnit} y todavía no se guarda.</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Seguir contando</AlertDialogCancel>
+              <AlertDialogAction className="bg-red-600 hover:bg-red-700" onClick={closeForm}>Descartar</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
 
         {/* ── Detalle de cajas ── */}
         <BoxesDialog

@@ -135,6 +135,30 @@ describe("conteo por partes", () => {
   });
 });
 
+describe("avance del conteo", () => {
+  const context = async () => (await request(app).get("/inventory/count-context?warehouse=Q1").set(as("operator"))).body;
+
+  it("indica ubicaciones y productos ya contados, con la última primero", async () => {
+    await rows("insert into locations(id,warehouse,shelf,type) values ('test-n1','Q1','Nivel 1','shelf') on conflict do nothing");
+    expect(await context()).toMatchObject({ cycle: { name: "Diciembre", totalProducts: 4 }, products: [], locations: [] });
+    await count("p1", [{ weight: "470" }], { locationId: "test-n1", location: "Nivel 1" });
+    await count("p2", [{ weight: "10" }], { locationId: "test-n1", location: "Nivel 1" });
+    await count("p1", [{ weight: "1000" }], { location: "Pasillo" });
+    const body = await context();
+    expect(body.locations).toMatchObject([
+      { locationId: null, label: "Pasillo", products: 1, countedBy: "u-operator" },
+      { locationId: "test-n1", label: "Nivel 1", products: 2 },
+    ]);
+    expect(body.products).toEqual(expect.arrayContaining([{ productId: "p1", total: 1470 }, { productId: "p2", total: 10 }]));
+  });
+
+  it("deja fuera lo reemplazado por un reconteo", async () => {
+    await count("p1", [{ weight: "5" }], { location: "Pasillo" });
+    await count("p1", [{ weight: "7" }], { location: "Rampa", countMode: "replace" });
+    expect((await context()).locations.map((l: any) => l.label)).toEqual(["Rampa"]);
+  });
+});
+
 describe("registro", () => {
   it("descuenta la tara y acepta coma decimal", async () => {
     await count("p1", [{ weight: "210,5", tare: "10" }, { weight: "20", tare: "1.8", lot: "L1" }]);
