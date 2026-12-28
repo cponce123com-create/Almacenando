@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -65,7 +66,7 @@ const api = async (path: string, opts?: RequestInit) => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 // ---------------------------------------------------------------------------
 // Status config

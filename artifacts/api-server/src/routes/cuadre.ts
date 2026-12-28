@@ -54,13 +54,13 @@ router.get("/", requireAuth, requireRole("supervisor", "admin", "operator"), asy
   if (codes.length > 0) {
     // Source 1: ERP — the same code can refer to different products by warehouse.
     const erpRows = await db.execute(sql`
-      SELECT cr.warehouse, br.type, br.code, MAX(br.ultimo_consumo) AS ultimo_consumo
+      SELECT cr.warehouse, br.type, br.code, MAX(br.ultimo_consumo)::text AS ultimo_consumo
       FROM balance_records br
       JOIN cuadre_records cr ON cr.warehouse = br.warehouse
       JOIN cuadre_items ci ON ci.cuadre_id = cr.id
         AND ci.code = br.code
         AND ci.type IS NOT DISTINCT FROM br.type
-      WHERE cr.id = ANY(${ids}) AND br.code = ANY(${codes})
+      WHERE cr.id = ANY(${sql.param(ids)}::text[]) AND br.code = ANY(${sql.param(codes)}::text[])
       GROUP BY cr.warehouse, br.type, br.code
     `);
     for (const row of erpRows.rows as { warehouse: string; type: string | null; code: string; ultimo_consumo: string | null }[]) {
@@ -73,14 +73,14 @@ router.get("/", requireAuth, requireRole("supervisor", "admin", "operator"), asy
 
     // Source 2: Sistema — MAX(record_date) from inventory_records as fallback
     const sysRows = await db.execute(sql`
-      SELECT p.warehouse, p.type, p.code, MAX(ir.record_date) AS last_consumption_date
+      SELECT p.warehouse, p.type, p.code, MAX(ir.record_date)::text AS last_consumption_date
       FROM inventory_records ir
       JOIN products p ON ir.product_id = p.id
-      JOIN cuadre_records cr ON cr.warehouse = p.warehouse AND cr.id = ANY(${ids})
+      JOIN cuadre_records cr ON cr.warehouse = p.warehouse AND cr.id = ANY(${sql.param(ids)}::text[])
       JOIN cuadre_items ci ON ci.cuadre_id = cr.id
         AND ci.code = p.code
         AND ci.type IS NOT DISTINCT FROM p.type
-      WHERE p.code = ANY(${codes})
+      WHERE p.code = ANY(${sql.param(codes)}::text[])
       GROUP BY p.warehouse, p.type, p.code
     `);
     for (const row of sysRows.rows as { warehouse: string; type: string | null; code: string; last_consumption_date: string | null }[]) {

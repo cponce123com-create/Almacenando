@@ -36,7 +36,7 @@ app.use(helmet({
       scriptSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "https://fonts.gstatic.com"],
-      imgSrc: ["'self'", "https://res.cloudinary.com", "https://drive.google.com", "data:"],
+      imgSrc: ["'self'", "https://res.cloudinary.com", "https://drive.google.com", "https://*.googleusercontent.com", "data:"],
       connectSrc: [
         "'self'",
         "https://res.cloudinary.com",

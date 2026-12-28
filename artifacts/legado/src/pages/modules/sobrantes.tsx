@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppLayout } from "@/components/layout/AppLayout";
@@ -37,7 +38,7 @@ const apiForm = async (path: string, body: FormData, method = "POST") => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 const STATUS_MAP: Record<string, { label: string; bg: string; text: string; border: string }> = {
   pending:  { label: "Pendiente",  bg: "#fffbeb", text: "#92400e", border: "#fde68a" },

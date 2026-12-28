@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppLayout } from "@/components/layout/AppLayout";
@@ -41,7 +42,7 @@ const api = async (path: string, opts?: RequestInit) => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 const EPP_CATEGORIES = [
   "Protección respiratoria", "Protección ocular", "Protección de manos",

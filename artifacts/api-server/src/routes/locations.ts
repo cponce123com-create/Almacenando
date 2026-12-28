@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { and, eq, like, count, isNotNull, inArray, desc, sql, or } from "drizzle-orm";
+import { and, eq, like, count, isNotNull, isNull, inArray, desc, sql, or } from "drizzle-orm";
 import { db } from "@workspace/db";
 import { inventoryRecordsTable, locationsTable, pickItemsTable, productsTable } from "@workspace/db";
 import { requireAuth, requireRole, type AuthenticatedRequest } from "../lib/auth.js";
@@ -7,6 +7,7 @@ import { asyncHandler } from "../lib/async-handler.js";
 import { generateId } from "../lib/id.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { parsePagination } from "../lib/pagination.js";
+import { round3 } from "../lib/inventory-count.js";
 import { z } from "zod/v4";
 
 /**
@@ -158,6 +159,7 @@ router.get(
       location: inventoryRecordsTable.location,
       locationId: inventoryRecordsTable.locationId,
       createdAt: inventoryRecordsTable.createdAt,
+      cycleId: inventoryRecordsTable.cycleId,
     })
       .from(inventoryRecordsTable)
       .innerJoin(productsTable, eq(inventoryRecordsTable.productId, productsTable.id))
@@ -168,13 +170,19 @@ router.get(
           inArray(inventoryRecordsTable.location, legacyLocationLabels),
         ),
         isNotNull(inventoryRecordsTable.physicalCount),
+        isNull(inventoryRecordsTable.supersededAt),
       ))
       .orderBy(desc(inventoryRecordsTable.recordDate), desc(inventoryRecordsTable.createdAt));
 
     const latestByProductLocation = new Map<string, typeof rows[number]>();
     for (const row of rows) {
       const key = `${row.productId}::${row.locationId ?? row.location ?? ""}`;
-      if (!latestByProductLocation.has(key)) latestByProductLocation.set(key, row);
+      const latest = latestByProductLocation.get(key);
+      if (!latest) latestByProductLocation.set(key, row);
+      // Otra parte del mismo conteo en la misma ubicación: se suma.
+      else if (latest.cycleId === row.cycleId && (row.cycleId !== null || latest.recordDate === row.recordDate)) {
+        latestByProductLocation.set(key, { ...latest, physicalCount: round3(Number(latest.physicalCount) + Number(row.physicalCount)) });
+      }
     }
     res.json({ data: [...latestByProductLocation.values()] });
   }),

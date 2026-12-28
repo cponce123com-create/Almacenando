@@ -76,10 +76,11 @@ export const aiLimiter = rateLimit({
   skip: shouldSkip,
 });
 
-/** 500 requests per 15 minutes per IP — general API catch-all */
+/** 2000 requests per 15 minutes per IP — general API catch-all.
+ *  Todo el almacén sale por la misma IP, así que el límite se reparte entre todos los equipos. */
 export const generalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 500,
+  limit: 2000,
   standardHeaders: "draft-7",
   legacyHeaders: false,
   message: { error: "Demasiadas solicitudes. Intenta más tarde." },

@@ -11,14 +11,17 @@ import {
   inventoryResetArchivesTable,
   usersTable,
 } from "@workspace/db";
-import { eq, and, desc, asc, count, sql, inArray, not, isNull, lte } from "drizzle-orm";
+import { eq, and, desc, asc, count, sql, inArray, isNull, gte } from "drizzle-orm";
 import { requireAuth, requireRole, type AuthenticatedRequest } from "../lib/auth.js";
 import { generateId } from "../lib/id.js";
 import { z } from "zod/v4";
 import { asyncHandler } from "../lib/async-handler.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { parsePagination } from "../lib/pagination.js";
-import { logger } from "../lib/logger.js";
+import { todayPeru } from "../lib/date.js";
+import {
+  balanceKey, loadLatestBalances, lockCycle, recalcCycleProduct, refreshCycleCounters,
+} from "../lib/inventory-count.js";
 
 /**
  * Ciclos de Inventario
@@ -30,6 +33,13 @@ import { logger } from "../lib/logger.js";
  */
 
 const router = Router();
+
+/** Estados con conteo físico hecho; los verificados y los alertados también tienen diferencia. */
+const COUNTED_STATUSES = ["counted", "verified", "consumption_alert"] as const;
+
+const STATUS_KEYS: Record<string, "consumptionAlert" | "withoutMovement" | undefined> = {
+  consumption_alert: "consumptionAlert", without_movement: "withoutMovement",
+};
 
 const createCycleSchema = z.object({
   warehouse: z.string().min(1),
@@ -108,11 +118,8 @@ router.get("/active", requireAuth, asyncHandler(async (req, res) => {
   };
 
   for (const s of statusCounts) {
-    if (s.status === "consumption_alert") stats.consumptionAlert = Number(s.count);
-    else {
-      const key = s.status as keyof typeof stats;
-      if (key in stats) stats[key] = Number(s.count);
-    }
+    const key = STATUS_KEYS[s.status] ?? s.status as keyof typeof stats;
+    if (key in stats) stats[key] = Number(s.count);
     stats.total += Number(s.count);
   }
 
@@ -167,37 +174,7 @@ router.post("/", requireAuth, requireRole("supervisor", "admin"), asyncHandler(a
     return;
   }
 
-  // Read the complete latest snapshot, summing the product's separate locations.
-  const latestBalances = await db.execute(sql`
-    WITH latest_snapshot AS (
-      SELECT batch_id, balance_date
-      FROM balance_records
-      WHERE warehouse = ${warehouse}
-      ORDER BY balance_date DESC, created_at DESC, id DESC
-      LIMIT 1
-    )
-    SELECT br.type, br.code,
-      SUM(br.quantity)::text AS quantity,
-      MAX(br.ultimo_consumo)::text AS ultimo_consumo,
-      MAX(br.batch_id) AS batch_id
-    FROM balance_records br
-    JOIN latest_snapshot s
-      ON br.balance_date = s.balance_date
-     AND br.batch_id IS NOT DISTINCT FROM s.batch_id
-    WHERE br.warehouse = ${warehouse}
-    GROUP BY br.type, br.code
-  `);
-
-  const balanceByCode = new Map<string, { quantity: string; ultimoConsumo: string | null; batchId: string }>();
-  for (const row of latestBalances.rows as {
-    type: string | null; code: string; quantity: string; ultimo_consumo: string | null; batch_id: string;
-  }[]) {
-    balanceByCode.set(`${row.type ?? ""}::${row.code}`, {
-      quantity: row.quantity,
-      ultimoConsumo: row.ultimo_consumo,
-      batchId: row.batch_id,
-    });
-  }
+  const balanceByCode = await loadLatestBalances(db, warehouse);
 
   // Get latest inventory record date per product for priority calculation
   const lastInventories = await db.execute(sql`
@@ -213,14 +190,14 @@ router.post("/", requireAuth, requireRole("supervisor", "admin"), asyncHandler(a
     inventoryDateMap.set(row.product_id, row.record_date);
   }
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayPeru();
 
   // Build cycle products with priority: higher priority = more urgent to count
   const cycleProducts = products.map((p) => {
-    const balance = balanceByCode.get(`${p.type ?? ""}::${p.code}`);
+    const balance = balanceByCode.get(balanceKey(p.type, p.code));
     const lastInvDate = inventoryDateMap.get(p.id);
     const balanceBatchId = balance?.batchId ?? null;
-    const initialQty = balance?.quantity ? parseFloat(balance.quantity) : null;
+    const initialQty = balance?.quantity ?? null;
     const ultimoConsumo = balance?.ultimoConsumo ?? null;
 
     // Priority calculation:
@@ -302,7 +279,7 @@ router.post("/reset", requireAuth, requireRole("admin"), asyncHandler(async (req
 
   const cycleId = generateId();
   const archiveId = generateId();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayPeru();
   const result = await db.transaction(async (tx) => {
     const recordIdResult = await tx.execute(sql`
       SELECT ir.id
@@ -483,11 +460,8 @@ router.get("/:id/progress", requireAuth, asyncHandler(async (req, res) => {
   };
 
   for (const s of statusCounts) {
-    if (s.status === "consumption_alert") stats.consumptionAlert = Number(s.count);
-    else {
-      const key = s.status as keyof typeof stats;
-      if (key in stats) stats[key] = Number(s.count);
-    }
+    const key = STATUS_KEYS[s.status] ?? s.status as keyof typeof stats;
+    if (key in stats) stats[key] = Number(s.count);
     stats.total += Number(s.count);
   }
 
@@ -521,11 +495,21 @@ router.get("/:id/progress", requireAuth, asyncHandler(async (req, res) => {
     });
   }
 
+  // Cuántos pesajes vigentes suman el conteo de cada producto.
+  const partRows = await db.execute(sql`
+    SELECT product_id, COUNT(*)::int AS parts
+    FROM inventory_records
+    WHERE cycle_id = ${cycle.id} AND superseded_at IS NULL AND physical_count IS NOT NULL
+    GROUP BY product_id
+  `);
+  const partsByProduct = new Map((partRows.rows as { product_id: string; parts: number }[]).map(row => [row.product_id, row.parts]));
+
   res.json({
     cycle,
     stats,
     products: results.map(r => ({
       ...r.cp,
+      countParts: partsByProduct.get(r.product.id) ?? 0,
       code: r.product.code,
       productName: r.product.name,
       unit: r.product.unit,
@@ -631,13 +615,18 @@ router.patch("/:id/products/:productId", requireAuth, requireRole("supervisor", 
     return;
   }
 
+  if (parsed.data.status === "verified" && (existing.status !== "counted" || existing.physicalCount === null)) {
+    res.status(409).json({ error: "Solo se puede verificar un producto con conteo físico y sin alertas pendientes." });
+    return;
+  }
+
   const updateData: Record<string, unknown> = {
     status: parsed.data.status,
     updatedAt: new Date(),
   };
 
   if (parsed.data.status === "counted") {
-    updateData.countedDate = new Date().toISOString().slice(0, 10);
+    updateData.countedDate = todayPeru();
     updateData.countedBy = req.userId;
     if (parsed.data.physicalCount !== undefined) {
       const physicalCount = Number(parsed.data.physicalCount);
@@ -666,32 +655,7 @@ router.patch("/:id/products/:productId", requireAuth, requireRole("supervisor", 
       eq(inventoryCycleProductsTable.productId, productId as string)
     ));
 
-  // Update cycle counters
-  const statusCounts = await db.select({
-    status: inventoryCycleProductsTable.status,
-    count: count(),
-  })
-    .from(inventoryCycleProductsTable)
-    .where(eq(inventoryCycleProductsTable.cycleId, id as string))
-    .groupBy(inventoryCycleProductsTable.status);
-
-  const counters = { counted: 0, withoutMovement: 0 };
-  for (const s of statusCounts) {
-    if (s.status === "counted" || s.status === "verified") {
-      counters.counted += Number(s.count);
-    }
-    if (s.status === "without_movement") {
-      counters.withoutMovement += Number(s.count);
-    }
-  }
-
-  await db.update(inventoryCyclesTable)
-    .set({
-      countedProducts: counters.counted,
-      withoutMovement: counters.withoutMovement,
-      updatedAt: new Date(),
-    })
-    .where(eq(inventoryCyclesTable.id, id as string));
+  await db.transaction(tx => refreshCycleCounters(tx, id as string));
 
   void writeAuditLog({
     userId: req.userId,
@@ -716,6 +680,7 @@ router.post("/:id/detect-no-movement", requireAuth, requireRole("supervisor", "a
     .limit(1);
 
   if (!cycle) { res.status(404).json({ error: "Ciclo no encontrado" }); return; }
+  if (cycle.status !== "active") { res.status(409).json({ error: "El ciclo está cerrado y ya no se puede modificar." }); return; }
 
   // Get all pending products in this cycle with their current balance info
   const pendingProducts = await db.select({
@@ -812,13 +777,7 @@ router.post("/:id/detect-no-movement", requireAuth, requireRole("supervisor", "a
       ));
   }
 
-  // Update cycle counter
-  await db.update(inventoryCyclesTable)
-    .set({
-      withoutMovement: marked,
-      updatedAt: new Date(),
-    })
-    .where(eq(inventoryCyclesTable.id, id as string));
+  await db.transaction(tx => refreshCycleCounters(tx, id as string));
 
   void writeAuditLog({
     userId: req.userId,
@@ -836,192 +795,101 @@ router.post("/:id/detect-no-movement", requireAuth, requireRole("supervisor", "a
   });
 }));
 
-// ── Sync cycle with actual inventory records ─────────────────────────
-// Sincroniza manualmente el progreso del ciclo con todos los registros
-// de inventario reales del almacén. Útil cuando el auto-update no
-// alcanzó a registrar productos o cuando se importaron registros.
+// ── Recalcular el ciclo ──────────────────────────────────────────────────────
+// Vuelve a sumar los registros de ESTE ciclo. Los conteos anteriores a su inicio
+// no entran. Conserva verificaciones y alertas de consumo cuando nada cambió.
 
 router.post("/:id/sync", requireAuth, requireRole("supervisor", "admin"), asyncHandler(async (req: AuthenticatedRequest, res) => {
-  const { id } = req.params;
+  const id = req.params.id as string;
 
-  const [cycle] = await db.select().from(inventoryCyclesTable)
-    .where(eq(inventoryCyclesTable.id, id as string))
-    .limit(1);
+  const result = await db.transaction(async (tx) => {
+    const cycle = await lockCycle(tx, id);
+    if (!cycle) return { status: 404, error: "Ciclo no encontrado" } as const;
+    if (cycle.status !== "active") return { status: 400, error: "El ciclo ya está cerrado. No se puede sincronizar." } as const;
 
-  if (!cycle) { res.status(404).json({ error: "Ciclo no encontrado" }); return; }
-  if (cycle.status !== "active") { res.status(400).json({ error: "El ciclo ya está cerrado. No se puede sincronizar." }); return; }
+    // Registros hechos durante el ciclo que quedaron sin vincular.
+    await tx.update(inventoryRecordsTable).set({ cycleId: cycle.id }).where(and(
+      eq(inventoryRecordsTable.warehouse, cycle.warehouse),
+      isNull(inventoryRecordsTable.cycleId),
+      gte(inventoryRecordsTable.createdAt, cycle.createdAt),
+    ));
 
-  // Use only each product's latest physical count. Summing historical counts
-  // inflated quantities whenever a product had been counted more than once.
-  const inventoryRecords = await db.execute(sql`
-    SELECT DISTINCT ON (ir.product_id)
-      ir.product_id,
-      ir.id AS inventory_record_id,
-      ir.record_date AS latest_date,
-      ir.physical_count AS physical_count,
-      ir.previous_balance AS system_balance,
-      ir.registered_by AS counted_by
-    FROM inventory_records ir
-    JOIN products p ON p.id = ir.product_id
-    WHERE p.warehouse = ${cycle.warehouse}
-      AND p.status = 'active'
-      AND ir.warehouse = ${cycle.warehouse}
-      AND ir.physical_count IS NOT NULL
-    ORDER BY ir.product_id, ir.record_date DESC, ir.created_at DESC, ir.id DESC
-  `);
+    const counted = await tx.selectDistinct({ productId: inventoryRecordsTable.productId, code: productsTable.code, type: productsTable.type })
+      .from(inventoryRecordsTable)
+      .innerJoin(productsTable, eq(inventoryRecordsTable.productId, productsTable.id))
+      .where(eq(inventoryRecordsTable.cycleId, cycle.id));
+    const inCycle = await tx.select({
+      productId: inventoryCycleProductsTable.productId, inventoryRecordId: inventoryCycleProductsTable.inventoryRecordId,
+    }).from(inventoryCycleProductsTable).where(eq(inventoryCycleProductsTable.cycleId, cycle.id));
+    const known = new Set(inCycle.map(row => row.productId));
 
-  const rows = inventoryRecords.rows as {
-    product_id: string;
-    inventory_record_id: string;
-    latest_date: string;
-    physical_count: string | number;
-    system_balance: string | number;
-    counted_by: string | null;
-  }[];
-
-  let synced = 0;
-  let added = 0;
-  let skipped = 0;
-
-  for (const row of rows) {
-    // Buscar si el producto ya está en el ciclo
-    const [existingCp] = await db.select({ id: inventoryCycleProductsTable.id })
-      .from(inventoryCycleProductsTable)
-      .where(and(
-        eq(inventoryCycleProductsTable.cycleId, id as string),
-        eq(inventoryCycleProductsTable.productId, row.product_id)
-      ))
-      .limit(1);
-
-    const physicalCount = Number(row.physical_count);
-    const balance = Number(row.system_balance);
-    const diff = physicalCount - balance;
-
-    if (existingCp) {
-      // Actualizar el producto existente
-      await db.update(inventoryCycleProductsTable)
-        .set({
-          status: "counted",
-          physicalCount,
-          finalQuantity: physicalCount,
-          difference: diff,
-          countedDate: row.latest_date,
-          countedBy: row.counted_by,
-          inventoryRecordId: row.inventory_record_id,
-          updatedAt: new Date(),
-        } as any)
-        .where(eq(inventoryCycleProductsTable.id, existingCp.id));
-      synced++;
-    } else {
-      // Agregar el producto al ciclo (no estaba registrado)
-      const id_gen = generateId();
-      await db.insert(inventoryCycleProductsTable).values({
-        id: id_gen,
-        cycleId: id as string,
-        productId: row.product_id,
-        status: "counted",
-        physicalCount,
-        finalQuantity: physicalCount,
-        difference: diff,
-        countedDate: row.latest_date,
-        countedBy: row.counted_by,
-        inventoryRecordId: row.inventory_record_id,
-        initialQuantity: balance,
-        updatedAt: new Date(),
-      } as any);
-      added++;
+    const missing = counted.filter(row => !known.has(row.productId));
+    if (missing.length > 0) {
+      const balances = await loadLatestBalances(tx, cycle.warehouse);
+      await tx.insert(inventoryCycleProductsTable).values(missing.map(row => {
+        const balance = balances.get(balanceKey(row.type, row.code));
+        return {
+          id: generateId(), cycleId: cycle.id, productId: row.productId,
+          initialQuantity: balance?.quantity ?? null, initialUltimoConsumo: balance?.ultimoConsumo ?? null,
+          initialBalanceBatchId: balance?.batchId ?? null,
+        };
+      }));
     }
-  }
 
-  // Recalcular contadores del ciclo
-  const totalProducts = await db.select({ total: count() })
-    .from(inventoryCycleProductsTable)
-    .where(eq(inventoryCycleProductsTable.cycleId, id as string));
+    // También los que apuntan a un registro que no es de este ciclo: vuelven a pendiente.
+    const toRecalc = new Set([
+      ...counted.map(row => row.productId),
+      ...inCycle.filter(row => row.inventoryRecordId !== null).map(row => row.productId),
+    ]);
+    for (const productId of toRecalc) await recalcCycleProduct(tx, cycle.id, productId);
+    const counters = await refreshCycleCounters(tx, cycle.id);
+    return { status: 200, synced: toRecalc.size - missing.length, added: missing.length, counters } as const;
+  });
 
-  const statusCounts = await db.select({
-    status: inventoryCycleProductsTable.status,
-    count: count(),
-  })
-    .from(inventoryCycleProductsTable)
-    .where(eq(inventoryCycleProductsTable.cycleId, id as string))
-    .groupBy(inventoryCycleProductsTable.status);
-
-  let counted = 0;
-  let withoutMovement = 0;
-  for (const s of statusCounts) {
-    if (s.status === "counted" || s.status === "verified") counted += Number(s.count);
-    if (s.status === "without_movement") withoutMovement += Number(s.count);
-  }
-
-  await db.update(inventoryCyclesTable)
-    .set({
-      totalProducts: Number(totalProducts[0]?.total ?? 0),
-      countedProducts: counted,
-      withoutMovement,
-      updatedAt: new Date(),
-    })
-    .where(eq(inventoryCyclesTable.id, id as string));
+  if (result.status !== 200) { res.status(result.status).json({ error: result.error }); return; }
+  const { synced, added, counters } = result;
 
   void writeAuditLog({
     userId: req.userId,
     action: "sync",
     resource: "inventory_cycle",
-    resourceId: id as string,
-    details: { synced, added, skipped },
+    resourceId: id,
+    details: { synced, added },
     ipAddress: req.ip,
   });
 
   res.json({
-    message: `Sincronización completada: ${synced} actualizados, ${added} agregados, ${skipped} saltados`,
-    synced,
-    added,
-    skipped,
-    totalProducts: Number(totalProducts[0]?.total ?? 0),
-    countedProducts: counted,
-    withoutMovement,
+    message: `Ciclo recalculado: ${synced} actualizados, ${added} agregados`,
+    synced, added,
+    totalProducts: counters.totalProducts,
+    countedProducts: counters.countedProducts,
+    withoutMovement: counters.withoutMovement,
   });
 }));
 
 // ── Close cycle ─────────────────────────────────────────────────────────────
 
 router.post("/:id/close", requireAuth, requireRole("supervisor", "admin"), asyncHandler(async (req: AuthenticatedRequest, res) => {
-  const { id } = req.params;
+  const id = req.params.id as string;
+  const markPendingAsSkipped = req.body?.markPendingAsSkipped === true;
 
-  const [cycle] = await db.select().from(inventoryCyclesTable)
-    .where(eq(inventoryCyclesTable.id, id as string))
-    .limit(1);
-
-  if (!cycle) { res.status(404).json({ error: "Ciclo no encontrado" }); return; }
-  if (cycle.status !== "active") { res.status(400).json({ error: "El ciclo ya está cerrado" }); return; }
-
-  // Count final stats
-  const statusCounts = await db.select({
-    status: inventoryCycleProductsTable.status,
-    count: count(),
-  })
-    .from(inventoryCycleProductsTable)
-    .where(eq(inventoryCycleProductsTable.cycleId, id as string))
-    .groupBy(inventoryCycleProductsTable.status);
-
-  const counters = { counted: 0, withoutMovement: 0, pending: 0 };
-  for (const s of statusCounts) {
-    if (s.status === "counted" || s.status === "verified") counters.counted += Number(s.count);
-    else if (s.status === "without_movement") counters.withoutMovement += Number(s.count);
-    else if (s.status === "pending") counters.pending += Number(s.count);
-  }
-
-  const [updated] = await db.update(inventoryCyclesTable)
-    .set({
-      status: "closed",
-      endDate: new Date().toISOString().slice(0, 10),
-      countedProducts: counters.counted,
-      withoutMovement: counters.withoutMovement,
-      closedBy: req.userId,
-      closedAt: new Date(),
-      updatedAt: new Date(),
-    })
-    .where(eq(inventoryCyclesTable.id, id as string))
-    .returning();
+  const result = await db.transaction(async (tx) => {
+    const cycle = await lockCycle(tx, id);
+    if (!cycle) return { status: 404, error: "Ciclo no encontrado" } as const;
+    if (cycle.status !== "active") return { status: 400, error: "El ciclo ya está cerrado" } as const;
+    if (markPendingAsSkipped) {
+      await tx.update(inventoryCycleProductsTable).set({ status: "skipped", updatedAt: new Date() })
+        .where(and(eq(inventoryCycleProductsTable.cycleId, id), inArray(inventoryCycleProductsTable.status, ["pending", "assigned"])));
+    }
+    const counters = await refreshCycleCounters(tx, id);
+    const [updated] = await tx.update(inventoryCyclesTable)
+      .set({ status: "closed", endDate: todayPeru(), closedBy: req.userId, closedAt: new Date(), updatedAt: new Date() })
+      .where(eq(inventoryCyclesTable.id, id))
+      .returning();
+    return { status: 200, updated, counters } as const;
+  });
+  if (result.status !== 200) { res.status(result.status).json({ error: result.error }); return; }
+  const { updated, counters } = result;
 
   // ── Get critical differences (top 10) ──
   const criticalProducts = await db.select({
@@ -1032,7 +900,7 @@ router.post("/:id/close", requireAuth, requireRole("supervisor", "admin"), async
     .innerJoin(productsTable, eq(inventoryCycleProductsTable.productId, productsTable.id))
     .where(and(
       eq(inventoryCycleProductsTable.cycleId, id as string),
-      eq(inventoryCycleProductsTable.status, "counted"),
+      inArray(inventoryCycleProductsTable.status, [...COUNTED_STATUSES]),
       sql`ABS(${inventoryCycleProductsTable.difference}) >= 0.01`
     ))
     .orderBy(sql`ABS(${inventoryCycleProductsTable.difference}) DESC`)
@@ -1052,13 +920,15 @@ router.post("/:id/close", requireAuth, requireRole("supervisor", "admin"), async
     action: "close",
     resource: "inventory_cycle",
     resourceId: id as string,
-    details: { pending: counters.pending, counted: counters.counted, withoutMovement: counters.withoutMovement, criticalCount: criticalDifferences.length },
+    details: { pending: counters.pending, skipped: counters.skipped, counted: counters.countedProducts, withoutMovement: counters.withoutMovement, consumptionAlert: counters.consumptionAlert, criticalCount: criticalDifferences.length },
     ipAddress: req.ip,
   });
 
   res.json({
     ...updated,
     pendingProducts: counters.pending,
+    skippedProducts: counters.skipped,
+    consumptionAlerts: counters.consumptionAlert,
     criticalDifferences,
   });
 }));
@@ -1099,10 +969,19 @@ router.get("/history", requireAuth, asyncHandler(async (req, res) => {
     .limit(limit)
     .offset(offset);
 
-  // Calcular pending para cada ciclo
+  // Los omitidos al cerrar y los que quedaron con consumo posterior no son pendientes.
+  const statusRows = cycles.length > 0 ? await db.select({
+    cycleId: inventoryCycleProductsTable.cycleId, status: inventoryCycleProductsTable.status, count: count(),
+  }).from(inventoryCycleProductsTable)
+    .where(inArray(inventoryCycleProductsTable.cycleId, cycles.map(c => c.id)))
+    .groupBy(inventoryCycleProductsTable.cycleId, inventoryCycleProductsTable.status) : [];
+  const countOf = (cycleId: string, ...statuses: string[]) => statusRows
+    .filter(row => row.cycleId === cycleId && statuses.includes(row.status)).reduce((sum, row) => sum + Number(row.count), 0);
   const data = cycles.map(c => ({
     ...c,
-    pending: Math.max(0, c.totalProducts - c.countedProducts - c.withoutMovement),
+    pending: countOf(c.id, "pending", "assigned"),
+    skipped: countOf(c.id, "skipped"),
+    consumptionAlert: countOf(c.id, "consumption_alert"),
   }));
 
   res.json({ data, total, page, limit });
@@ -1129,11 +1008,11 @@ router.get("/:id/summary", requireAuth, asyncHandler(async (req, res) => {
     .groupBy(inventoryCycleProductsTable.status);
 
   const stats = {
-    pending: 0, counted: 0, verified: 0,
+    pending: 0, counted: 0, verified: 0, consumptionAlert: 0,
     withoutMovement: 0, skipped: 0, total: 0,
   };
   for (const s of statusCounts) {
-    const key = s.status as keyof typeof stats;
+    const key = STATUS_KEYS[s.status] ?? s.status as keyof typeof stats;
     if (key in stats) stats[key] = Number(s.count);
     stats.total += Number(s.count);
   }
@@ -1147,7 +1026,7 @@ router.get("/:id/summary", requireAuth, asyncHandler(async (req, res) => {
     .innerJoin(productsTable, eq(inventoryCycleProductsTable.productId, productsTable.id))
     .where(and(
       eq(inventoryCycleProductsTable.cycleId, id as string),
-      eq(inventoryCycleProductsTable.status, "counted"),
+      inArray(inventoryCycleProductsTable.status, [...COUNTED_STATUSES]),
     ));
 
   let exactMatch = 0;
@@ -1156,14 +1035,15 @@ router.get("/:id/summary", requireAuth, asyncHandler(async (req, res) => {
 
   for (const r of productsWithCount) {
     const diff = r.cp.difference;
-    if (diff === null || Math.abs(diff) < 0.01) exactMatch++;
+    if (diff === null) continue;
+    if (Math.abs(diff) < 0.01) exactMatch++;
     else if (diff > 0) surplus++;
     else shortage++;
   }
 
   // Top 10 largest absolute differences
   const largestDiff = [...productsWithCount]
-    .filter(r => r.cp.difference !== null)
+    .filter(r => r.cp.difference !== null && Math.abs(r.cp.difference) >= 0.01)
     .sort((a, b) => Math.abs(b.cp.difference ?? 0) - Math.abs(a.cp.difference ?? 0))
     .slice(0, 10)
     .map(r => ({
@@ -1175,36 +1055,23 @@ router.get("/:id/summary", requireAuth, asyncHandler(async (req, res) => {
       difference: r.cp.difference,
     }));
 
-  const notCounted = stats.total - stats.counted - stats.verified - stats.withoutMovement - stats.skipped;
+  const notCounted = stats.total - stats.counted - stats.verified - stats.consumptionAlert - stats.withoutMovement - stats.skipped;
 
   // ── Sessions (group inventory_records by date) ──
-  const cycleProductIds = await db.select({ productId: inventoryCycleProductsTable.productId })
-    .from(inventoryCycleProductsTable)
-    .where(eq(inventoryCycleProductsTable.cycleId, id as string));
-
-  if (cycleProductIds.length === 0) {
-    res.json({
-      cycle,
-      stats,
-      differences: {
-        exactMatch, surplus, shortage,
-        notCounted,
-        largestDifferences: largestDiff,
-      },
-      sessions: [],
-    });
-    return;
-  }
-
-  const pidList = cycleProductIds.map(r => r.productId);
-
+  // Los ciclos cerrados antes de vincular registros se ubican por fecha de creación.
   const sessionRows = await db.execute(sql`
-    SELECT
-      ir.record_date,
+    SELECT ir.record_date::text AS record_date,
       COUNT(DISTINCT ir.product_id) AS product_count,
       COUNT(*)::int AS record_count
     FROM inventory_records ir
-    WHERE ir.product_id IN (${sql.join(pidList.map(id => sql`${id}`), sql`, `)})    GROUP BY ir.record_date
+    WHERE ir.cycle_id = ${cycle.id}
+      OR (
+        ir.cycle_id IS NULL
+        AND ir.created_at >= (SELECT created_at FROM inventory_cycles WHERE id = ${cycle.id})
+        AND ir.created_at <= COALESCE((SELECT closed_at FROM inventory_cycles WHERE id = ${cycle.id}), NOW())
+        AND ir.product_id IN (SELECT product_id FROM inventory_cycle_products WHERE cycle_id = ${cycle.id})
+      )
+    GROUP BY ir.record_date
     ORDER BY ir.record_date DESC
   `);
 

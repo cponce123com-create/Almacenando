@@ -66,12 +66,10 @@ function AlertBadge({ level }: { level: string }) {
   return <Badge className="bg-amber-100 text-amber-700 border-amber-200 hover:bg-amber-100 text-xs">Próximo</Badge>;
 }
 
-function InventoryEstadoBadge({ sys, phys }: { sys: unknown; phys: unknown }) {
-  const sysVal = parseFloat(sys as string) || 0;
-  const physVal = phys != null && phys !== "" ? parseFloat(phys as string) : null;
-  if (physVal === null) return <span className="text-xs text-slate-400">—</span>;
-  const diff = physVal - sysVal;
-  if (Math.abs(diff) < 0.001) return (
+function InventoryEstadoBadge({ diff, replaced }: { diff: number | null; replaced: boolean }) {
+  if (replaced) return <span className="text-xs text-slate-500">Recontado</span>;
+  if (diff === null) return <span className="text-xs text-slate-400">—</span>;
+  if (Math.abs(diff) < 0.01) return (
     <span style={{ background: "#dcfce7", color: "#15803d", padding: "2px 10px", borderRadius: 9999, fontSize: 11, fontWeight: 600 }}>Cuadrado</span>
   );
   if (diff > 0) return (
@@ -192,19 +190,23 @@ function ReportTable({ type, data }: { type: ReportType; data: Record<string, un
         {data.map((r, i) => {
           const sys = parseFloat(r.previousBalance as string) || 0;
           const phys = r.physicalCount != null && r.physicalCount !== "" ? parseFloat(r.physicalCount as string) : null;
-          const diff = phys != null ? phys - sys : null;
+          // Diferencia del producto completo, sumando todas sus partes.
+          const diff = r.countDifference as number | null;
           return (
             <TableRow key={i}>
               <TableCell className="font-mono text-xs">{r.productCode as string}</TableCell>
               <TableCell className="text-sm">{r.productName as string}</TableCell>
               <TableCell className="text-sm text-slate-500">{fmtDate(r.recordDate)}</TableCell>
               <TableCell className="text-right font-mono text-sm">{sys.toFixed(2)}</TableCell>
-              <TableCell className="text-right font-mono text-sm">{phys != null ? phys.toFixed(2) : "—"}</TableCell>
+              <TableCell className="text-right font-mono text-sm">
+                {phys != null ? phys.toFixed(2) : "—"}
+                {(r.countParts as number) > 1 && <span className="block text-[11px] text-slate-500">de {(r.countTotal as number).toFixed(2)} en {r.countParts as number} partes</span>}
+              </TableCell>
               <TableCell className={`text-right font-mono text-sm font-semibold ${diff == null ? "" : diff < 0 ? "text-red-600" : diff > 0 ? "text-blue-600" : "text-emerald-600"}`}>
                 {diff != null ? (diff >= 0 ? `+${diff.toFixed(2)}` : diff.toFixed(2)) : "—"}
               </TableCell>
               <TableCell className="text-center">
-                <InventoryEstadoBadge sys={r.previousBalance} phys={r.physicalCount} />
+                <InventoryEstadoBadge diff={diff} replaced={Boolean(r.supersededAt)} />
               </TableCell>
               <TableCell className="text-sm text-slate-500">{fmtDate(r.lastConsumptionDate)}</TableCell>
               <TableCell className="text-sm text-slate-500">{(r.operario as string) || "—"}</TableCell>

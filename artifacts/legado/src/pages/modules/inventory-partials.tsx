@@ -2,11 +2,13 @@
 // Keeping this file separate reduces inventory.tsx from ~906 to ~600 lines
 // and makes each sub-component independently testable.
 
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { getAuthHeaders, refreshAccessToken } from "@/hooks/use-auth";
+import { photoSrc } from "@/lib/photo";
 import { Search, X, ChevronsUpDown, ImageOff, Box, PackageX, CheckCircle2, AlertTriangle, TrendingUp, TrendingDown, ClipboardList, Loader2, Camera } from "lucide-react";
 
 // ── Shared types ──────────────────────────────────────────────────────────────
@@ -18,13 +20,28 @@ export interface InventoryBox {
 }
 export interface InventoryRecord {
   id: string; warehouse: string; productId: string; recordDate: string;
-  previousBalance: string; inputs: string; outputs: string; finalBalance: string;
-  physicalCount?: string | null; photoUrl?: string | null;
+  previousBalance: number; inputs: number; outputs: number; finalBalance: number;
+  physicalCount?: number | null; photoUrl?: string | null;
   location?: string | null; locationId?: string | null; notes?: string | null;
   responsible?: string | null; missingLabel?: boolean | null;
   registeredBy: string; createdAt: string; boxes?: InventoryBox[];
   lastConsumptionDate?: string | null;
+  roundId?: string | null; cycleId?: string | null;
+  /** Fecha en que un reconteo reemplazó este registro. */
+  supersededAt?: string | null;
+  /** Conteo del producto sumando todas sus partes. */
+  countGroup?: { total: number; parts: number; systemBalance: number; difference: number } | null;
 }
+export interface ProductCount {
+  cycle: { id: string; name: string } | null;
+  parts: Array<{ id: string; recordDate: string; physicalCount: number; location: string | null; countedBy: string | null }>;
+  total: number;
+  systemBalance: number | null;
+  balanceDate: string | null;
+  /** NOW reportó consumo después del conteo: hay que pesar todo otra vez. */
+  needsRecount: boolean;
+}
+export type CountMode = "add" | "replace";
 export interface InventoryStats {
   totalProducts: number; withoutRecords: number; exact: number;
   withDifference: number; surplus: number; shortage: number;
@@ -72,6 +89,12 @@ export function getAutoTare(code: string): number | null {
   return null;
 }
 
+export const newBox = (tare = ""): BoxEntry => ({ weight: "", tare, customTare: "", netWeight: "0.000", lot: "" });
+
+/** Identifica un formulario: si se reenvía por un corte de red, el servidor no lo guarda dos veces. */
+export const newRequestId = () =>
+  `${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("")}`;
+
 /** Calcula el peso neto = bruto - tara */
 export function calcNetWeight(gross: string, tare: string): string {
   const g = parseFloat(gross) || 0;
@@ -83,9 +106,9 @@ export function calcNetWeight(gross: string, tare: string): string {
 export const EMPTY_PRODUCTS: Product[] = [];
 export const EMPTY_BALANCES: BalanceRecord[] = [];
 
-export const today = () => new Date().toISOString().slice(0, 10);
+export const today = () => todayPeru();
 export const emptyBoxes = (): BoxEntry[] =>
-  Array.from({ length: NUM_BOXES }, () => ({ weight: "", tare: "", netWeight: "0.000", lot: "" }));
+  Array.from({ length: NUM_BOXES }, () => newBox());
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -447,7 +470,7 @@ export function PhotoViewer({ url, onClose }: { url: string; onClose: () => void
           className="absolute -top-3 -right-3 bg-white rounded-full p-1 shadow-lg text-slate-700 hover:text-red-600">
           <X className="w-5 h-5" />
         </button>
-        <img src={url} alt="Foto de etiqueta" className="w-full rounded-xl shadow-2xl object-contain max-h-[80vh]" />
+        <img src={photoSrc(url)} alt="Foto de etiqueta" className="w-full rounded-xl shadow-2xl object-contain max-h-[80vh]" />
       </div>
     </div>
   );
@@ -571,7 +594,8 @@ export function BoxesDialog({ record, productName, unit, onClose, onViewPhoto }:
                 <div className="flex-1 min-w-0">
                   {box.weight && (
                     <p className="text-sm font-semibold text-slate-800">
-                      {parseFloat(box.weight).toFixed(2)} <span className="text-xs font-normal text-slate-500">{unit}</span>
+                      {calcNetWeight(box.weight, box.tare ?? "")} <span className="text-xs font-normal text-slate-500">{unit} netos</span>
+                      {Number(box.tare) > 0 && <span className="ml-2 text-xs font-normal text-slate-400">bruto {parseFloat(box.weight).toFixed(2)} · tara {parseFloat(box.tare!).toFixed(2)}</span>}
                     </p>
                   )}
                   {box.lot && <p className="text-xs text-slate-500 truncate">{box.lot}</p>}
@@ -579,7 +603,7 @@ export function BoxesDialog({ record, productName, unit, onClose, onViewPhoto }:
                 {box.photoUrl ? (
                   <button onClick={() => onViewPhoto(box.photoUrl!)}
                     className="shrink-0 w-12 h-12 rounded-lg overflow-hidden border border-slate-200 hover:opacity-80 transition-opacity">
-                    <img src={box.photoUrl} alt="Foto caja" className="w-full h-full object-cover" />
+                    <img src={photoSrc(box.photoUrl, 200)} alt="Foto caja" className="w-full h-full object-cover" />
                   </button>
                 ) : (
                   <div className="shrink-0 w-12 h-12 rounded-lg bg-slate-100 flex items-center justify-center">
@@ -598,100 +622,54 @@ export function BoxesDialog({ record, productName, unit, onClose, onViewPhoto }:
   );
 }
 
-// ── InventarioPrevioBanner ─────────────────────────────────────────────────────
+// ── ConteoPrevio ──────────────────────────────────────────────────────────────
+// Muestra lo ya pesado del producto en el ciclo y pregunta si el nuevo peso se
+// suma a esas partes o las reemplaza.
 
-export function InventarioPrevioBanner({
-  productId,
-  warehouse,
-  previousBalance,
-  unit,
-}: {
-  productId: string;
-  warehouse: string;
-  previousBalance: string;
-  unit: string;
+export function ConteoPrevio({ data, unit, mode, onModeChange }: {
+  data: ProductCount; unit: string; mode: CountMode; onModeChange: (mode: CountMode) => void;
 }) {
-  const [prevRecords, setPrevRecords] = useState<InventoryRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!productId) { setPrevRecords([]); return; }
-    setLoading(true);
-    apiJson(`/api/inventory?productId=${productId}&warehouse=${warehouse}&limit=50`)
-      .then((r: any) => {
-        const records = (r.data ?? r ?? []) as InventoryRecord[];
-        const withCount = records.filter(rec => rec.physicalCount != null && parseFloat(rec.physicalCount) > 0);
-        setPrevRecords(withCount);
-      })
-      .catch(() => setPrevRecords([]))
-      .finally(() => setLoading(false));
-  }, [productId, warehouse]);
-
-  if (loading) {
-    return (
-      <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 animate-pulse">
-        <div className="h-4 bg-slate-200 rounded w-3/4 mb-2" />
-        <div className="h-3 bg-slate-200 rounded w-1/2" />
-      </div>
-    );
-  }
-
-  if (prevRecords.length === 0) return null;
-
-  const totalYaInventariado = prevRecords.reduce(
-    (sum, r) => sum + (r.physicalCount ? parseFloat(r.physicalCount) : 0), 0
-  );
-  const saldoSistema = parseFloat(previousBalance) || 0;
-  const saldoPendiente = Math.max(0, saldoSistema - totalYaInventariado);
-  const latestDate = prevRecords.reduce(
-    (latest, r) => r.recordDate > latest ? r.recordDate : latest,
-    prevRecords[0]?.recordDate ?? ""
-  );
-
+  if (data.parts.length === 0) return null;
+  const options: Array<{ value: CountMode; label: string; help: string }> = [
+    { value: "add", label: "Sumar a lo ya contado", help: "Estoy pesando otra parte del mismo producto." },
+    { value: "replace", label: "Recontar desde cero", help: "Lo anterior queda en el historial, pero ya no cuenta." },
+  ];
   return (
-    <div className="rounded-lg border border-amber-200 bg-amber-50 overflow-hidden">
-      <div className="px-4 py-3">
-        <div className="flex items-center gap-2 mb-2">
-          <ClipboardList className="w-4 h-4 text-amber-600" />
-          <span className="text-xs font-bold text-amber-800 uppercase tracking-wider">
-            Ya inventariado anteriormente
-          </span>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div>
-            <p className="text-[10px] text-amber-600 font-semibold uppercase">Registros</p>
-            <p className="text-lg font-bold text-slate-800">{prevRecords.length}</p>
-          </div>
-          <div>
-            <p className="text-[10px] text-amber-600 font-semibold uppercase">Total ya contado</p>
-            <p className="text-lg font-bold text-emerald-700">
-              {totalYaInventariado.toFixed(3)} <span className="text-xs font-normal text-slate-500">{unit}</span>
-            </p>
-          </div>
-          <div>
-            <p className="text-[10px] text-amber-600 font-semibold uppercase">Saldo pendiente</p>
-            <p className={`text-lg font-bold ${saldoPendiente > 0.001 ? "text-blue-700" : "text-slate-400"}`}>
-              {saldoPendiente.toFixed(3)} <span className="text-xs font-normal text-slate-500">{unit}</span>
-            </p>
-          </div>
-          <div>
-            <p className="text-[10px] text-amber-600 font-semibold uppercase">Últ. conteo</p>
-            <p className="text-sm font-semibold text-slate-700">{latestDate}</p>
-          </div>
-        </div>
-        {saldoPendiente < 0.001 && saldoSistema > 0.001 && (
-          <div className="mt-2 flex items-center gap-2 text-xs font-medium text-emerald-700 bg-emerald-100 rounded-lg px-3 py-1.5">
-            <CheckCircle2 className="w-4 h-4" />
-            Ya has inventariado todo el saldo del sistema para este producto.
-          </div>
-        )}
-        {saldoPendiente > 0.001 && (
-          <div className="mt-2 flex items-center gap-2 text-xs font-medium text-amber-700 bg-amber-100 rounded-lg px-3 py-1.5">
-            <AlertTriangle className="w-4 h-4" />
-            Aún faltan {saldoPendiente.toFixed(3)} {unit} por inventariar de este producto.
-          </div>
-        )}
+    <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 space-y-3">
+      <div className="flex items-center gap-2">
+        <ClipboardList className="w-4 h-4 text-amber-600" />
+        <span className="text-sm font-semibold text-amber-900">
+          Ya contado {data.cycle ? "en este ciclo" : "en esta fecha"}: {data.total.toFixed(3)} {unit}
+        </span>
       </div>
+      <ul className="space-y-1 text-xs text-slate-600">
+        {data.parts.map(part => (
+          <li key={part.id} className="flex flex-wrap gap-x-2">
+            <span className="font-mono font-semibold text-slate-800">{part.physicalCount.toFixed(3)} {unit}</span>
+            <span>{part.recordDate}</span>
+            {part.location && <span>· {part.location}</span>}
+            {part.countedBy && <span>· {part.countedBy}</span>}
+          </li>
+        ))}
+      </ul>
+      {data.needsRecount && (
+        <p className="flex items-start gap-2 rounded bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          NOW reportó consumo después de este conteo. Conviene pesar todo el producto otra vez.
+        </p>
+      )}
+      <fieldset className="grid gap-2 sm:grid-cols-2">
+        <legend className="sr-only">Qué hacer con lo ya contado</legend>
+        {options.map(option => (
+          <label key={option.value} className={`flex cursor-pointer items-start gap-2 rounded-md border bg-white px-3 py-2 ${mode === option.value ? "border-emerald-500 ring-1 ring-emerald-500" : "border-slate-200"}`}>
+            <input type="radio" name="count-mode" className="mt-0.5" checked={mode === option.value} onChange={() => onModeChange(option.value)} />
+            <span>
+              <span className="block text-sm font-medium text-slate-900">{option.label}</span>
+              <span className="block text-xs text-slate-500">{option.help}</span>
+            </span>
+          </label>
+        ))}
+      </fieldset>
     </div>
   );
 }

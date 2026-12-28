@@ -133,23 +133,6 @@ function makeSelectChain(rows: Record<string, unknown>[]) {
   return chain;
 }
 
-function makeInsertChain(returning: Record<string, unknown>[]) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const chain: any = {};
-  chain.values = vi.fn(() => chain);
-  chain.onConflictDoNothing = vi.fn(() => chain);
-  chain.returning = vi.fn(() => Promise.resolve(returning));
-  return chain;
-}
-
-function makeDeleteChain(returning: Record<string, unknown>[]) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const chain: any = {};
-  chain.where = vi.fn(() => chain);
-  chain.returning = vi.fn(() => Promise.resolve(returning));
-  return chain;
-}
-
 function createApp() {
   const app = express();
   app.use(express.json());
@@ -180,6 +163,7 @@ function mockRequireAuth(role = "operator") {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+// Altas, ediciones y borrados: ver inventory-flow.test.ts (base real).
 describe("Inventory Routes", () => {
   beforeEach(() => {
     // vi.resetAllMocks clears both call history AND mockReturnValueOnce queues,
@@ -269,73 +253,6 @@ describe("Inventory Routes", () => {
 
       expect(res.status).toBe(400);
     });
-
-    it("creates a record successfully and returns 201", async () => {
-      mockRequireAuth("operator");
-
-      const createdRecord = {
-        id: "rec-new", ...validPayload,
-        physicalCount: null, photoUrl: null, notes: null,
-        registeredBy: "user-1", createdAt: new Date(), updatedAt: new Date(),
-      };
-
-      // Handler calls: product lookup, then transactionally inserts record and reads boxes
-      dbSelectMock
-        .mockReturnValueOnce(makeSelectChain([{ code: "PROD-01", name: "Producto A" }]))  // product
-        .mockReturnValueOnce(makeSelectChain([]));                                          // boxes after insert
-      dbInsertMock
-        .mockReturnValueOnce(makeInsertChain([createdRecord])); // record insert
-
-      const res = await request(createApp())
-        .post("/api/inventory")
-        .set("Authorization", `Bearer ${makeToken("operator")}`)
-        .send(validPayload);
-
-      expect(res.status).toBe(201);
-      expect(res.body.id).toBe("rec-new");
-      expect(res.body.finalBalance).toBe("130");
-    });
-
-    it("derives physicalCount from box weights when boxes are provided", async () => {
-      mockRequireAuth("supervisor");
-
-      const boxesData = JSON.stringify([
-        { weight: "30.5", lot: "L-001" },
-        { weight: "25.0", lot: "L-002" },
-      ]);
-      const capturedValues: Record<string, unknown>[] = [];
-
-      dbSelectMock
-        .mockReturnValueOnce(makeSelectChain([{ code: "PROD-01", name: "Producto A" }]))
-        .mockReturnValueOnce(makeSelectChain([])); // boxes list after insert
-
-      dbInsertMock.mockImplementation(() => {
-        const chain: Record<string, unknown> = {};
-        chain.values = vi.fn((v: unknown) => {
-          capturedValues.push(v as Record<string, unknown>);
-          return chain;
-        });
-        chain.returning = vi.fn(() =>
-          Promise.resolve([{
-            id: "rec-new", ...validPayload,
-            physicalCount: "55.5", finalBalance: "55.5",
-            photoUrl: null, notes: null,
-            registeredBy: "user-1", createdAt: new Date(), updatedAt: new Date(),
-          }])
-        );
-        return chain;
-      });
-
-      const res = await request(createApp())
-        .post("/api/inventory")
-        .set("Authorization", `Bearer ${makeToken("supervisor")}`)
-        .send({ ...validPayload, boxesData });
-
-      expect(res.status).toBe(201);
-      // physicalCount on the inserted record should be the sum of box weights (30.5 + 25.0 = 55.5)
-      const inserted = capturedValues.find(v => (v as Record<string, unknown>).physicalCount);
-      expect(inserted?.physicalCount).toBe("55.5");
-    });
   });
 
   // ── DELETE /:id ───────────────────────────────────────────────────────────
@@ -356,21 +273,8 @@ describe("Inventory Routes", () => {
       expect(res.status).toBe(403);
     });
 
-    it("deletes the record and returns 200 when called by a supervisor", async () => {
-      mockRequireAuth("supervisor");
-      // DELETE handler does: db.delete(inventoryRecordsTable).where(...).returning()
-      dbDeleteMock.mockReturnValueOnce(makeDeleteChain([{ id: "rec-1" }]));
-
-      const res = await request(createApp())
-        .delete("/api/inventory/rec-1")
-        .set("Authorization", `Bearer ${makeToken("supervisor")}`);
-
-      expect(res.status).toBe(200);
-    });
-
     it("returns 404 when the record does not exist", async () => {
       mockRequireAuth("supervisor");
-      dbDeleteMock.mockReturnValueOnce(makeDeleteChain([])); // no rows deleted
 
       const res = await request(createApp())
         .delete("/api/inventory/nonexistent")
