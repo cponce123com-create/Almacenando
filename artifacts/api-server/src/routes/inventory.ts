@@ -390,6 +390,61 @@ router.get("/product-count", requireAuth, asyncHandler(async (req, res) => {
   });
 }));
 
+// ── Avance del conteo ────────────────────────────────────────────────────────
+// Qué ubicaciones y productos ya tienen conteo vigente en el ciclo activo (o en
+// la fecha de hoy, si no hay ciclo) y cuál fue el último registro.
+
+router.get("/count-context", requireAuth, asyncHandler(async (req, res) => {
+  const warehouse = String(req.query.warehouse ?? "");
+  if (!warehouse) { res.status(400).json({ error: "Indica el almacén." }); return; }
+
+  const [cycle] = await db.select({
+    id: inventoryCyclesTable.id, name: inventoryCyclesTable.name,
+    totalProducts: inventoryCyclesTable.totalProducts, countedProducts: inventoryCyclesTable.countedProducts,
+  }).from(inventoryCyclesTable)
+    .where(and(eq(inventoryCyclesTable.warehouse, warehouse), eq(inventoryCyclesTable.status, "active")))
+    .orderBy(desc(inventoryCyclesTable.createdAt)).limit(1);
+
+  const records = await db.select({
+    productId: inventoryRecordsTable.productId, physicalCount: inventoryRecordsTable.physicalCount,
+    locationId: inventoryRecordsTable.locationId, location: inventoryRecordsTable.location,
+    countedAt: inventoryRecordsTable.createdAt, countedBy: usersTable.name,
+  }).from(inventoryRecordsTable)
+    .leftJoin(usersTable, eq(inventoryRecordsTable.registeredBy, usersTable.id))
+    .where(and(
+      eq(inventoryRecordsTable.warehouse, warehouse),
+      isNull(inventoryRecordsTable.supersededAt),
+      isNotNull(inventoryRecordsTable.physicalCount),
+      cycle
+        ? eq(inventoryRecordsTable.cycleId, cycle.id)
+        : and(isNull(inventoryRecordsTable.cycleId), eq(inventoryRecordsTable.recordDate, todayPeru())),
+    ))
+    .orderBy(desc(inventoryRecordsTable.createdAt), desc(inventoryRecordsTable.id));
+
+  const products = new Map<string, number>();
+  // Las escritas a mano no tienen id: se agrupan por su texto.
+  const locations = new Map<string, { locationId: string | null; label: string; productIds: Set<string>; countedAt: Date; countedBy: string | null }>();
+  for (const record of records) { // del más reciente al más antiguo
+    products.set(record.productId, round3((products.get(record.productId) ?? 0) + Number(record.physicalCount)));
+    const label = record.location?.trim() ?? "";
+    if (!record.locationId && !label) continue;
+    const key = record.locationId ?? `text:${label.toLocaleLowerCase()}`;
+    const used = locations.get(key);
+    if (used) used.productIds.add(record.productId);
+    else locations.set(key, {
+      locationId: record.locationId, label, productIds: new Set([record.productId]),
+      countedAt: record.countedAt, countedBy: record.countedBy,
+    });
+  }
+
+  res.json({
+    cycle: cycle ?? null,
+    products: [...products].map(([productId, total]) => ({ productId, total })),
+    // La primera es la última que se usó.
+    locations: [...locations.values()].map(({ productIds, ...location }) => ({ ...location, products: productIds.size })),
+  });
+}));
+
 // ── Template ───────────────────────────────────────────────────────────────────
 
 const IMPORT_TEMPLATE_HEADERS = [
