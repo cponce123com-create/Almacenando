@@ -4,6 +4,7 @@ import { balanceSyncRunsTable, inventoryCyclesTable } from "@workspace/db";
 import { and, desc, eq, like, sql } from "drizzle-orm";
 import { requireAuth } from "../lib/auth.js";
 import { asyncHandler } from "../lib/async-handler.js";
+import { currentCountsSql } from "../lib/inventory-count.js";
 
 const router = Router();
 
@@ -20,7 +21,7 @@ router.get("/summary", requireAuth, asyncHandler(async (req, res) => {
 
   const cycleAlerts = cycle ? await db.execute(sql`
     SELECT cp.product_id AS "productId", p.code, p.name, cp.status, cp.counted_date AS "countedDate",
-      cp.physical_count AS "physicalCount", cp.final_quantity AS "systemBalance", cp.difference
+      cp.physical_count AS "physicalCount", cp.physical_count - cp.difference AS "systemBalance", cp.difference
     FROM inventory_cycle_products cp
     JOIN products p ON p.id = cp.product_id
     WHERE cp.cycle_id = ${cycle.id} AND cp.status = 'consumption_alert'
@@ -35,10 +36,11 @@ router.get("/summary", requireAuth, asyncHandler(async (req, res) => {
 
   const incidents = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (ir.product_id) ir.*
-      FROM inventory_records ir
+      SELECT ir.id, ir.warehouse, ir.record_date, ir.location, ir.missing_label, ir.product_id,
+        current_count.previous_balance, current_count.physical_count
+      FROM (${currentCountsSql}) current_count
+      JOIN inventory_records ir ON ir.id = current_count.record_id
       WHERE ir.warehouse = ${warehouse}
-      ORDER BY ir.product_id, ir.record_date DESC, ir.created_at DESC, ir.id DESC
     )
     SELECT ir.id, ir.warehouse, ir.record_date AS "recordDate", ir.physical_count AS "physicalCount",
       ir.previous_balance AS "systemBalance", ir.missing_label AS "missingLabel", ir.location,
@@ -60,10 +62,11 @@ router.get("/summary", requireAuth, asyncHandler(async (req, res) => {
 
   const incidentTotals = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (ir.product_id) ir.*
-      FROM inventory_records ir
+      SELECT ir.id, ir.warehouse, ir.record_date, ir.location, ir.missing_label, ir.product_id,
+        current_count.previous_balance, current_count.physical_count
+      FROM (${currentCountsSql}) current_count
+      JOIN inventory_records ir ON ir.id = current_count.record_id
       WHERE ir.warehouse = ${warehouse}
-      ORDER BY ir.product_id, ir.record_date DESC, ir.created_at DESC, ir.id DESC
     )
     SELECT COUNT(*) FILTER (WHERE COALESCE(missing_label, false)
       OR (physical_count IS NOT NULL AND ABS(physical_count - previous_balance) >= 0.01))::int AS incidents,

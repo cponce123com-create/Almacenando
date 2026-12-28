@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo } from "react";
 import { Link } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -36,7 +37,7 @@ const api = async (path: string, opts?: RequestInit) => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 const STATUS_CONFIG: Record<string, { label: string; className: string }> = {
   immobilized: { label: "Inmovilizado", className: "bg-red-100 text-red-700 border-red-200" },

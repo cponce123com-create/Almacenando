@@ -3,8 +3,8 @@ import multer from "multer";
 import * as XLSX from "xlsx";
 import { parseExcelBuffer, normalizeHeaders } from "../lib/excel-parser.js";
 import { db } from "@workspace/db";
-import { inventoryRecordsTable, productsTable, inventoryBoxesTable, inventoryCyclesTable, inventoryCycleProductsTable, locationsTable } from "@workspace/db";
-import { eq, desc, asc, sql, and, or, inArray, count, max, isNotNull } from "drizzle-orm";
+import { inventoryRecordsTable, productsTable, inventoryBoxesTable, inventoryCyclesTable, inventoryCycleProductsTable, locationsTable, usersTable } from "@workspace/db";
+import { eq, desc, asc, sql, and, inArray, count, max, isNull, isNotNull } from "drizzle-orm";
 import { requireAuth, requireRole, type AuthenticatedRequest } from "../lib/auth.js";
 import { generateId } from "../lib/id.js";
 import { z } from "zod/v4";
@@ -14,10 +14,18 @@ import { writeAuditLog } from "../lib/audit.js";
 import { parsePagination } from "../lib/pagination.js";
 import { logger } from "../lib/logger.js";
 import { validateMimeType } from "../lib/validate-mime.js";
+import { isIsoDate, todayPeru } from "../lib/date.js";
+import {
+  balanceKey, currentCountsSql, groupCounts, loadLatestBalances, lockActiveCycle, lockCycle, parseQuantity,
+  recalcCycleProduct, refreshCycleCounters, round3, supersedeCounts, type CountGroup, type Executor,
+} from "../lib/inventory-count.js";
 
 /**
  * Inventario
- * GET /inventory, POST /inventory, POST /inventory/:id/photos, DELETE /inventory/:id/photos/:idx
+ * GET /inventory, POST /inventory, PUT /inventory/:id, DELETE /inventory/:id
+ * GET /inventory/product-count, GET /inventory/template, POST /inventory/import
+ *
+ * Las reglas de cálculo (partes, reconteos, diferencias) están en lib/inventory-count.ts
  */
 
 const router = Router();
@@ -41,21 +49,100 @@ const boxUpload = upload.fields([
   { name: "photo4", maxCount: 1 },
 ]);
 
+const recordDateSchema = z.string().refine(isIsoDate, "La fecha del conteo no es válida.");
+const flag = z.preprocess(v => v === "true" || v === true, z.boolean());
+
 const inventorySchema = z.object({
   warehouse: z.string().min(1).default("General"),
   productId: z.string().min(1),
-  recordDate: z.string().min(1),
+  recordDate: recordDateSchema,
   responsible: z.string().optional(),
-  previousBalance: z.string().default("0"),
-  inputs: z.string().default("0"),
-  outputs: z.string().default("0"),
-  finalBalance: z.string().default("0"),
+  previousBalance: z.string().optional(),
   physicalCount: z.preprocess(v => (v === "" || v == null) ? null : v, z.string().nullable().optional()),
+  // "Sin stock": único modo de registrar un conteo de cero sin pesar cajas.
+  confirmZero: flag.optional().default(false),
+  // add = sumar a lo ya contado · replace = recontar desde cero
+  countMode: z.enum(["add", "replace"]).optional(),
+  clientRequestId: z.string().min(8).max(80).optional(),
   location: z.string().optional(),
   locationId: z.preprocess(value => value === "" || value == null ? null : value, z.string().nullable().optional()),
-  missingLabel: z.preprocess(v => v === "true" || v === true, z.boolean().optional().default(false)),
+  missingLabel: flag.optional().default(false),
   notes: z.string().optional(),
   boxesData: z.string().optional(),
+});
+
+// Sin valores por defecto: lo que no se envía no se toca.
+const inventoryUpdateSchema = z.object({
+  warehouse: z.string().min(1).optional(),
+  productId: z.string().min(1).optional(),
+  recordDate: recordDateSchema.optional(),
+  responsible: z.string().optional(),
+  previousBalance: z.string().optional(),
+  physicalCount: z.preprocess(v => (v === "" || v == null) ? undefined : v, z.string().optional()),
+  location: z.string().optional(),
+  locationId: z.preprocess(value => value === "" ? null : value, z.string().nullable().optional()),
+  missingLabel: z.preprocess(v => v === undefined ? undefined : v === "true" || v === true, z.boolean().optional()),
+  notes: z.string().optional(),
+  boxesData: z.string().optional(),
+});
+
+const boxesSchema = z.array(z.object({
+  weight: z.string().trim().nullish().transform(v => v ?? ""),
+  tare: z.string().trim().nullish().transform(v => v ?? ""),
+  lot: z.string().trim().max(120).nullish().transform(v => v ?? ""),
+  removePhoto: z.boolean().optional().default(false),
+  sourceBoxNumber: z.number().int().positive().optional(),
+})).max(50);
+
+type BoxInput = z.infer<typeof boxesSchema>[number];
+
+/** Valida las cajas recibidas y calcula el peso neto. Lanza un Error con un mensaje para el usuario. */
+function parseBoxes(raw: string): { boxes: BoxInput[]; netWeight: number | null } {
+  let json: unknown;
+  try { json = JSON.parse(raw); } catch { throw new Error("Los datos de cajas no tienen un formato válido."); }
+  const parsed = boxesSchema.safeParse(json);
+  if (!parsed.success) throw new Error("Revisa los pesos, taras y lotes de las cajas.");
+  let netWeight: number | null = null;
+  const boxes = parsed.data.map((box, index) => {
+    const weight = box.weight === "" ? 0 : parseQuantity(box.weight);
+    const tare = box.tare === "" ? 0 : parseQuantity(box.tare);
+    if (weight === null || tare === null || weight < 0 || tare < 0) {
+      throw new Error(`Caja ${index + 1}: el peso o la tara no es un número válido.`);
+    }
+    if (weight > 0 && tare > weight) throw new Error(`Caja ${index + 1}: la tara no puede ser mayor que el peso bruto.`);
+    if (weight > 0) netWeight = (netWeight ?? 0) + weight - tare;
+    return { ...box, weight: box.weight === "" ? "" : String(weight), tare: box.tare === "" ? "" : String(tare) };
+  });
+  return { boxes, netWeight: netWeight === null ? null : round3(netWeight) };
+}
+
+class CountError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+const isUniqueViolation = (err: unknown): boolean => {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return e?.code === "23505" || e?.cause?.code === "23505";
+};
+
+type InventoryRow = typeof inventoryRecordsTable.$inferSelect;
+
+/** Total vigente de cada registro, contando todas las partes de los productos indicados. */
+async function loadCountGroups(executor: Executor, productIds: string[]): Promise<Map<string, CountGroup>> {
+  if (productIds.length === 0) return new Map();
+  const rows = await executor.select({
+    id: inventoryRecordsTable.id, productId: inventoryRecordsTable.productId, cycleId: inventoryRecordsTable.cycleId,
+    recordDate: inventoryRecordsTable.recordDate, createdAt: inventoryRecordsTable.createdAt,
+    physicalCount: inventoryRecordsTable.physicalCount, previousBalance: inventoryRecordsTable.previousBalance,
+    supersededAt: inventoryRecordsTable.supersededAt,
+  }).from(inventoryRecordsTable).where(inArray(inventoryRecordsTable.productId, productIds));
+  return groupCounts(rows);
+}
+
+/** Datos del conteo que se guardan en la auditoría para poder ver el antes y el después. */
+const auditSnapshot = (r: InventoryRow) => ({
+  productId: r.productId, recordDate: r.recordDate, previousBalance: r.previousBalance, physicalCount: r.physicalCount,
+  location: r.location, missingLabel: r.missingLabel, notes: r.notes, responsible: r.responsible,
 });
 
 type Files = { [fieldname: string]: Express.Multer.File[] };
@@ -110,16 +197,23 @@ router.get("/progress", requireAuth, asyncHandler(async (req, res) => {
     .from(productsTable)
     .where(and(...productConditions));
 
-  // Productos que ya tienen al menos un registro de inventario
+  // Con un ciclo activo solo cuenta lo pesado en ese ciclo; si no, cualquier conteo.
   // NOTA: Usamos p.warehouse en vez de ir.warehouse porque la columna warehouse
-  // en inventory_records se agregó después (migración 0002, DEFAULT 'General'),
-  // lo que dejaba registros antiguos fuera del progreso.
+  // en inventory_records se agregó después (migración 0002, DEFAULT 'General').
+  const filters = [sql`p.status = 'active'`, sql`ir.superseded_at IS NULL`, sql`ir.physical_count IS NOT NULL`];
+  if (warehouse && warehouse !== "all") filters.push(sql`p.warehouse = ${warehouse}`);
+  if (type) filters.push(sql`p.type = ${type}`);
   const inventoriedResult = await db.execute(sql`
     SELECT COUNT(DISTINCT ir.product_id)::int AS inventoried
     FROM inventory_records ir
-    INNER JOIN products p ON p.id = ir.product_id AND p.status = 'active'
-    ${warehouse && warehouse !== "all" ? sql`WHERE p.warehouse = ${warehouse}` : type ? sql`WHERE p.type = ${type}` : sql``}
-    ${warehouse && warehouse !== "all" && type ? sql`AND p.type = ${type}` : sql``}
+    INNER JOIN products p ON p.id = ir.product_id
+    LEFT JOIN LATERAL (
+      SELECT c.id FROM inventory_cycles c
+      WHERE c.warehouse = p.warehouse AND c.status = 'active'
+      ORDER BY c.created_at DESC LIMIT 1
+    ) active ON true
+    WHERE ${sql.join(filters, sql` AND `)}
+      AND (active.id IS NULL OR ir.cycle_id = active.id)
   `);
   const inventoried = (inventoriedResult.rows[0] as { inventoried: number } | undefined)?.inventoried ?? 0;
   const total = Number(totalProducts?.total ?? 0);
@@ -144,16 +238,7 @@ router.get("/stats", requireAuth, asyncHandler(async (req, res) => {
     : sql``;
 
   const result = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (ir.product_id)
-        ir.product_id,
-        ir.previous_balance::numeric,
-        ir.physical_count::numeric
-      FROM inventory_records ir
-      JOIN products p ON p.id = ir.product_id
-      WHERE p.status = 'active' ${warehouseCond}
-      ORDER BY ir.product_id, ir.record_date DESC, ir.created_at DESC
-    )
+    WITH latest AS (${currentCountsSql})
     SELECT
       COUNT(*)::int AS total_products,
       COUNT(*) FILTER (WHERE l.product_id IS NULL)::int AS without_records,
@@ -238,6 +323,8 @@ router.get("/", requireAuth, asyncHandler(async (req, res) => {
     .where(inArray(inventoryRecordsTable.productId, productIds))
     .groupBy(inventoryRecordsTable.productId);
 
+  const groups = await loadCountGroups(db, productIds);
+
   const lcMap = new Map<string, string>();
   for (const row of lcRows) {
     if (row.lastConsumptionDate) lcMap.set(row.productId, row.lastConsumptionDate);
@@ -247,6 +334,8 @@ router.get("/", requireAuth, asyncHandler(async (req, res) => {
     data: flatRecords.map(r => ({
       ...r,
       boxes: boxMap.get(r.id) ?? [],
+      // Total del producto (todas sus partes) y diferencia contra el sistema.
+      countGroup: groups.get(r.id) ?? null,
       lastConsumptionDate: lcMap.get(r.productId) ?? null,
     })),
     total,
@@ -255,546 +344,51 @@ router.get("/", requireAuth, asyncHandler(async (req, res) => {
   });
 }));
 
-// ── Single ────────────────────────────────────────────────────────────────────
+// ── Lo ya contado de un producto ─────────────────────────────────────────────
+// Alimenta el aviso del formulario: qué partes hay, cuánto suman y si toca recontar.
 
-router.get("/:id", requireAuth, asyncHandler(async (req, res) => {
-  const { id } = req.params;
-  const records = await db.select().from(inventoryRecordsTable)
-    .where(eq(inventoryRecordsTable.id, id as string)).limit(1);
-  if (records.length === 0) { res.status(404).json({ error: "Registro no encontrado" }); return; }
-  const boxes = await db.select().from(inventoryBoxesTable)
-    .where(eq(inventoryBoxesTable.inventoryRecordId, id as string))
-    .orderBy(inventoryBoxesTable.boxNumber);
-  res.json({ ...records[0], boxes });
+router.get("/product-count", requireAuth, asyncHandler(async (req, res) => {
+  const productId = String(req.query.productId ?? "");
+  const date = typeof req.query.date === "string" && isIsoDate(req.query.date) ? req.query.date : todayPeru();
+  const [product] = await db.select().from(productsTable).where(eq(productsTable.id, productId)).limit(1);
+  if (!product) { res.status(404).json({ error: "Producto no encontrado" }); return; }
+
+  const [cycle] = await db.select({ id: inventoryCyclesTable.id, name: inventoryCyclesTable.name })
+    .from(inventoryCyclesTable)
+    .where(and(eq(inventoryCyclesTable.warehouse, product.warehouse), eq(inventoryCyclesTable.status, "active")))
+    .orderBy(desc(inventoryCyclesTable.createdAt)).limit(1);
+  const [cycleProduct] = cycle ? await db.select({ status: inventoryCycleProductsTable.status })
+    .from(inventoryCycleProductsTable)
+    .where(and(eq(inventoryCycleProductsTable.cycleId, cycle.id), eq(inventoryCycleProductsTable.productId, productId)))
+    .limit(1) : [];
+
+  const parts = await db.select({
+    id: inventoryRecordsTable.id, recordDate: inventoryRecordsTable.recordDate,
+    physicalCount: inventoryRecordsTable.physicalCount, location: inventoryRecordsTable.location,
+    countedBy: usersTable.name,
+  }).from(inventoryRecordsTable)
+    .leftJoin(usersTable, eq(inventoryRecordsTable.registeredBy, usersTable.id))
+    .where(and(
+      eq(inventoryRecordsTable.productId, productId),
+      eq(inventoryRecordsTable.warehouse, product.warehouse),
+      isNull(inventoryRecordsTable.supersededAt),
+      isNotNull(inventoryRecordsTable.physicalCount),
+      cycle
+        ? eq(inventoryRecordsTable.cycleId, cycle.id)
+        : and(isNull(inventoryRecordsTable.cycleId), eq(inventoryRecordsTable.recordDate, date)),
+    ))
+    .orderBy(asc(inventoryRecordsTable.recordDate), asc(inventoryRecordsTable.createdAt));
+
+  const balance = (await loadLatestBalances(db, product.warehouse)).get(balanceKey(product.type, product.code));
+  res.json({
+    cycle: cycle ?? null,
+    parts,
+    total: round3(parts.reduce((sum, part) => sum + Number(part.physicalCount), 0)),
+    systemBalance: balance?.quantity ?? null,
+    balanceDate: balance?.balanceDate ?? null,
+    needsRecount: cycleProduct?.status === "consumption_alert",
+  });
 }));
-
-// ── Create ────────────────────────────────────────────────────────────────────
-
-router.post(
-  "/",
-  requireAuth,
-  requireRole("supervisor", "admin", "operator"),
-  boxUpload,
-  asyncHandler(async (req, res) => {
-    const authedReq = req as AuthenticatedRequest;
-    const parsed = inventorySchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Datos inválidos" });
-      return;
-    }
-
-    if (parsed.data.locationId) {
-      const [location] = await db.select({ id: locationsTable.id }).from(locationsTable)
-        .where(and(eq(locationsTable.id, parsed.data.locationId), eq(locationsTable.warehouse, parsed.data.warehouse), eq(locationsTable.isActive, true))).limit(1);
-      if (!location) { res.status(400).json({ error: "La ubicación seleccionada no está activa o no pertenece al almacén elegido." }); return; }
-    }
-
-    const files = (req.files ?? {}) as Files;
-
-    let boxEntries: { weight: string; tare?: string; lot: string }[] = [];
-    if (parsed.data.boxesData) {
-      try { boxEntries = JSON.parse(parsed.data.boxesData); } catch (err) { logger.warn({ err }, "boxesData JSON inválido — se ignorarán las cajas"); }
-    }
-    const activeBoxes = boxEntries.filter(b => b.weight && parseFloat(b.weight) > 0);
-    const invalidTare = activeBoxes.some((box) => {
-      const gross = Number(box.weight);
-      const tare = Number(box.tare || 0);
-      return !Number.isFinite(gross) || !Number.isFinite(tare) || gross < 0 || tare < 0 || tare > gross;
-    });
-    if (invalidTare) {
-      res.status(400).json({ error: "La tara no puede ser mayor que el peso bruto de la caja." });
-      return;
-    }
-
-    let physicalCount = parsed.data.physicalCount ?? null;
-    if (activeBoxes.length > 0) {
-      const total = activeBoxes.reduce((sum, box) => sum + Number(box.weight) - Number(box.tare || 0), 0);
-      physicalCount = String(Number(total.toFixed(3)));
-    }
-
-    // Get product info for photo naming
-    const [product] = await db.select({ code: productsTable.code, name: productsTable.name, type: productsTable.type, warehouse: productsTable.warehouse })
-      .from(productsTable).where(eq(productsTable.id, parsed.data.productId)).limit(1);
-    const productLabel = product?.code ?? product?.name ?? parsed.data.productId;
-    const recordDate = parsed.data.recordDate;
-
-    // Upload box photos to Drive
-    const photoUrls = await uploadBoxPhotos(files, productLabel, recordDate);
-
-    // Legacy single photo fallback
-    let legacyPhotoUrl: string | null = null;
-    if (files["photo"]?.[0]) {
-      try {
-        const file = files["photo"][0]!;
-        const ext = "." + (file.mimetype.split("/")[1] ?? "jpg").replace("jpeg", "jpg");
-        const fileName = buildInventoryPhotoName(productLabel, recordDate, 0, ext);
-        const { url } = await uploadFileToDrive(file.buffer, fileName, file.mimetype);
-        legacyPhotoUrl = url;
-      } catch { logger.warn("Legacy photo upload failed"); }
-    }
-    const mainPhotoUrl = photoUrls[0] ?? legacyPhotoUrl;
-
-    // Detect photo upload failures
-    const photoWarnings = photoUrls.reduce((acc, url, i) => {
-      if (url === null && files[`photo${i}`]?.[0]) return acc + 1;
-      return acc;
-    }, 0);
-
-    const id = generateId();
-    let created: (typeof inventoryRecordsTable.$inferSelect) | undefined;
-    let boxes: (typeof inventoryBoxesTable.$inferSelect)[] = [];
-
-    // Obtener ronda activa para asignar round_id (raw SQL para evitar dependencias)
-    let activeRoundId: string | null = null;
-    try {
-      const result = await db.execute(sql`SELECT id FROM inventory_rounds WHERE warehouse = ${parsed.data.warehouse} AND status = 'active' LIMIT 1`);
-      const rows = result.rows as Array<{ id: string }> | undefined;
-      if (rows && rows.length > 0) activeRoundId = rows[0]!.id;
-    } catch { /* si no hay ronda activa, se guarda sin round_id */ }
-
-    await db.transaction(async (tx) => {
-      const [newRecord] = await tx.insert(inventoryRecordsTable).values({
-        id,
-        roundId: activeRoundId,
-        warehouse: parsed.data.warehouse,
-        productId: parsed.data.productId,
-        recordDate: parsed.data.recordDate,
-        responsible: parsed.data.responsible,
-        previousBalance: parsed.data.previousBalance,
-        inputs: parsed.data.inputs,
-        outputs: parsed.data.outputs,
-        finalBalance: physicalCount ?? parsed.data.finalBalance ?? parsed.data.previousBalance,
-        physicalCount: physicalCount ?? null,
-        photoUrl: mainPhotoUrl,
-        location: parsed.data.location ?? null,
-        locationId: parsed.data.locationId ?? null,
-        missingLabel: parsed.data.missingLabel ?? false,
-        notes: parsed.data.notes,
-        registeredBy: authedReq.userId,
-      } as any).returning();
-      created = newRecord;
-
-      for (let i = 0; i < boxEntries.length; i++) {
-        const box = boxEntries[i]!;
-        if (!box.weight && !box.lot && !photoUrls[i]) continue;
-        await tx.insert(inventoryBoxesTable).values({
-          id: generateId(),
-          inventoryRecordId: id,
-          boxNumber: i + 1,
-          weight: box.weight || null,
-          tare: box.tare && box.tare !== "otro" ? box.tare : null,
-          lot: box.lot || null,
-          photoUrl: photoUrls[i] ?? null,
-        });
-      }
-
-      boxes = await tx.select().from(inventoryBoxesTable)
-        .where(eq(inventoryBoxesTable.inventoryRecordId, id))
-        .orderBy(inventoryBoxesTable.boxNumber);
-    });
-
-    // ── Auto-update cycle progress if an active cycle exists ───────────
-    try {
-      const [activeCycle] = await db.select({ id: inventoryCyclesTable.id })
-        .from(inventoryCyclesTable)
-        .where(and(
-          eq(inventoryCyclesTable.warehouse, parsed.data.warehouse),
-          eq(inventoryCyclesTable.status, "active")
-        ))
-        .orderBy(desc(inventoryCyclesTable.createdAt))
-        .limit(1);
-
-      if (activeCycle && created) {
-        const currentMovement = await db.execute(sql`
-          WITH latest_snapshot AS (
-            SELECT batch_id, balance_date
-            FROM balance_records
-            WHERE warehouse = ${parsed.data.warehouse}
-            ORDER BY balance_date DESC, created_at DESC, id DESC
-            LIMIT 1
-          )
-          SELECT SUM(br.quantity)::text AS quantity,
-            MAX(br.ultimo_consumo)::text AS ultimo_consumo,
-            MAX(br.batch_id) AS batch_id
-          FROM balance_records br
-          JOIN latest_snapshot s
-            ON br.balance_date = s.balance_date
-           AND br.batch_id IS NOT DISTINCT FROM s.batch_id
-          WHERE br.warehouse = ${parsed.data.warehouse}
-            AND br.type = ${product?.type ?? "Q"}
-            AND br.code = ${product?.code ?? ""}
-        `);
-        const movementBaseline = currentMovement.rows[0] as { quantity: string | null; ultimo_consumo: string | null; batch_id: string | null } | undefined;
-        const [existingCp] = await db.select({
-          id: inventoryCycleProductsTable.id,
-          initialQuantity: inventoryCycleProductsTable.initialQuantity,
-        })
-          .from(inventoryCycleProductsTable)
-          .where(and(
-            eq(inventoryCycleProductsTable.cycleId, activeCycle.id),
-            eq(inventoryCycleProductsTable.productId, created.productId)
-          ))
-          .limit(1);
-
-        if (existingCp) {
-          const updateData: Partial<typeof inventoryCycleProductsTable.$inferSelect> = {
-            status: "counted" as const,
-            countedDate: created.recordDate,
-            countedBy: authedReq.userId,
-            finalUltimoConsumo: movementBaseline?.ultimo_consumo ?? null,
-            finalBalanceBatchId: movementBaseline?.batch_id ?? null,
-            updatedAt: new Date(),
-            inventoryRecordId: id,
-          };
-          if (physicalCount) {
-            const pCount = parseFloat(physicalCount);
-            updateData.physicalCount = pCount;
-            updateData.finalQuantity = pCount;
-            // Compare the physical count with NOW as of the inventory record,
-            // not with the possibly stale balance from when the cycle began.
-            const systemQty = movementBaseline?.quantity !== null && movementBaseline?.quantity !== undefined
-              ? Number(movementBaseline.quantity)
-              : created.previousBalance !== null ? Number(created.previousBalance) : existingCp.initialQuantity;
-            if (systemQty !== null) {
-              updateData.difference = pCount - systemQty;
-            }
-          }
-          await db.update(inventoryCycleProductsTable)
-            .set(updateData as any)
-            .where(eq(inventoryCycleProductsTable.id, existingCp.id));
-
-          // Update cycle counters
-          const statusCounts = await db.select({
-            status: inventoryCycleProductsTable.status,
-            count: count(),
-          })
-            .from(inventoryCycleProductsTable)
-            .where(eq(inventoryCycleProductsTable.cycleId, activeCycle.id))
-            .groupBy(inventoryCycleProductsTable.status);
-
-          let counted = 0;
-          let withoutMovement = 0;
-          for (const s of statusCounts) {
-            if (s.status === "counted" || s.status === "verified") counted += Number(s.count);
-            if (s.status === "without_movement") withoutMovement += Number(s.count);
-          }
-
-          await db.update(inventoryCyclesTable)
-            .set({
-              countedProducts: counted,
-              withoutMovement,
-              updatedAt: new Date(),
-            })
-            .where(eq(inventoryCyclesTable.id, activeCycle.id));
-        }
-      }
-    } catch (err) {
-      logger.warn({ err }, "Failed to auto-update cycle progress from inventory record");
-    }
-
-    void writeAuditLog({ userId: authedReq.userId, action: "create", resource: "inventory_record", resourceId: id, ipAddress: req.ip as string });
-    const responseBody: Record<string, unknown> = { ...created, boxes };
-    if (photoWarnings > 0) responseBody.photoWarnings = photoWarnings;
-    res.status(201).json(responseBody);
-  })
-);
-
-// ── Update ────────────────────────────────────────────────────────────────────
-
-router.put(
-  "/:id",
-  requireAuth,
-  requireRole("supervisor", "admin", "operator"),
-  boxUpload,
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const parsed = inventorySchema.partial().safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Datos inválidos" });
-      return;
-    }
-
-    const files = (req.files ?? {}) as Files;
-    const existingRecord = await db.select().from(inventoryRecordsTable)
-      .where(eq(inventoryRecordsTable.id, id as string)).limit(1);
-    if (!existingRecord[0]) { res.status(404).json({ error: "Registro no encontrado" }); return; }
-    if (parsed.data.locationId) {
-      const targetWarehouse = parsed.data.warehouse ?? existingRecord[0].warehouse;
-      const [location] = await db.select({ id: locationsTable.id }).from(locationsTable)
-        .where(and(eq(locationsTable.id, parsed.data.locationId), eq(locationsTable.warehouse, targetWarehouse), eq(locationsTable.isActive, true))).limit(1);
-      if (!location) { res.status(400).json({ error: "La ubicación seleccionada no está activa o no pertenece al almacén elegido." }); return; }
-    }
-    if (existingRecord[0].roundId) {
-      const [cycle] = await db.select({ status: inventoryCyclesTable.status })
-        .from(inventoryCyclesTable).where(eq(inventoryCyclesTable.id, existingRecord[0].roundId)).limit(1);
-      if (cycle?.status === "closed") {
-        res.status(409).json({ error: "No se pueden editar conteos de un ciclo cerrado." });
-        return;
-      }
-    }
-
-    let boxEntries: Array<{ weight: string; tare: string; lot: string; removePhoto: boolean; sourceBoxNumber?: number }> | undefined;
-    if (parsed.data.boxesData !== undefined) {
-      try {
-        const raw = JSON.parse(parsed.data.boxesData);
-        const boxesSchema = z.array(z.object({
-          weight: z.string().trim().default(""),
-          tare: z.string().trim().default(""),
-          lot: z.string().max(120).default(""),
-          removePhoto: z.boolean().default(false),
-          sourceBoxNumber: z.number().int().positive().optional(),
-        })).max(50);
-        const checked = boxesSchema.safeParse(raw);
-        if (!checked.success || checked.data.some(box =>
-          (box.weight !== "" && (!/^\d+(\.\d+)?$/.test(box.weight) || Number(box.weight) < 0))
-          || (box.tare !== "" && (!/^\d+(\.\d+)?$/.test(box.tare) || Number(box.tare) < 0))
-        )) {
-          res.status(400).json({ error: "Revisa los pesos, taras y lotes de las cajas." });
-          return;
-        }
-        boxEntries = checked.data;
-        if (boxEntries.some(box => box.weight !== "" && Number(box.weight) > 0 && Number(box.tare || 0) > Number(box.weight))) {
-          res.status(400).json({ error: "La tara no puede ser mayor que el peso bruto de la caja." });
-          return;
-        }
-      } catch {
-        res.status(400).json({ error: "Los datos de cajas no tienen un formato válido." });
-        return;
-      }
-    }
-
-    let photoUrl: string | undefined;
-    const productIdForPhoto = parsed.data.productId ?? existingRecord[0].productId;
-    const dateForPhoto = parsed.data.recordDate ?? existingRecord[0].recordDate;
-    const [photoProduct] = await db.select({ code: productsTable.code, name: productsTable.name })
-      .from(productsTable).where(eq(productsTable.id, productIdForPhoto)).limit(1);
-    const productLabel = photoProduct?.code ?? photoProduct?.name ?? productIdForPhoto;
-    const boxPhotoUrls = boxEntries ? await uploadBoxPhotos(files, productLabel, dateForPhoto) : [];
-    if (files.photo?.[0]) {
-      try {
-        const file = files.photo[0];
-        await validateMimeType(file.buffer, "image");
-        const ext = "." + (file.mimetype.split("/")[1] ?? "jpg").replace("jpeg", "jpg");
-        const fileName = buildInventoryPhotoName(productLabel, dateForPhoto, 0, ext);
-        const { url } = await uploadFileToDrive(file.buffer, fileName, file.mimetype);
-        photoUrl = url;
-      } catch { logger.warn({ fileId: id }, "Failed to upload inventory photo"); }
-    }
-    const updateData: Record<string, unknown> = { ...parsed.data };
-    delete updateData.boxesData;
-    if (photoUrl) updateData.photoUrl = photoUrl;
-    if (boxEntries) {
-      const boxesWithWeight = boxEntries.filter(box => box.weight && Number(box.weight) > 0);
-      const sum = boxesWithWeight.reduce((total, box) => total + Number(box.weight) - Number(box.tare || 0), 0);
-      const physicalCount = boxesWithWeight.length > 0
-        ? String(Number(sum.toFixed(3)))
-        : parsed.data.physicalCount ?? null;
-      updateData.physicalCount = physicalCount;
-      updateData.finalBalance = physicalCount ?? parsed.data.finalBalance ?? parsed.data.previousBalance ?? existingRecord[0].finalBalance;
-    }
-
-    const authedReq = req as AuthenticatedRequest;
-    const updated = await db.transaction(async (tx) => {
-      const [record] = await tx.update(inventoryRecordsTable)
-        .set(updateData)
-        .where(eq(inventoryRecordsTable.id, id as string)).returning();
-      if (!record) return null;
-
-      if (boxEntries) {
-        const currentBoxes = await tx.select().from(inventoryBoxesTable)
-          .where(eq(inventoryBoxesTable.inventoryRecordId, record.id));
-        const boxesByNumber = new Map(currentBoxes.map(box => [box.boxNumber, box]));
-        await tx.delete(inventoryBoxesTable).where(eq(inventoryBoxesTable.inventoryRecordId, record.id));
-        const replacementBoxes = boxEntries.flatMap((box, index) => {
-          const current = box.sourceBoxNumber ? boxesByNumber.get(box.sourceBoxNumber) : undefined;
-          const uploadedPhoto = boxPhotoUrls[index] ?? null;
-          const savedPhoto = uploadedPhoto || (box.removePhoto ? null : current?.photoUrl ?? null);
-          if (!box.weight && !box.lot && !savedPhoto) return [];
-          return [{
-            id: generateId(), inventoryRecordId: record.id, boxNumber: index + 1,
-            weight: box.weight || null, tare: box.tare || null, lot: box.lot || null, photoUrl: savedPhoto,
-          }];
-        });
-        if (replacementBoxes.length) await tx.insert(inventoryBoxesTable).values(replacementBoxes);
-      }
-
-      const linkedRows = await tx.select({
-        cycleId: inventoryCycleProductsTable.cycleId,
-        cycleProductId: inventoryCycleProductsTable.id,
-        productId: inventoryCycleProductsTable.productId,
-        warehouse: inventoryCyclesTable.warehouse,
-      })
-        .from(inventoryCycleProductsTable)
-        .innerJoin(inventoryCyclesTable, eq(inventoryCycleProductsTable.cycleId, inventoryCyclesTable.id))
-        .where(and(
-          eq(inventoryCyclesTable.status, "active"),
-          or(
-            eq(inventoryCycleProductsTable.inventoryRecordId, record.id),
-            and(
-              eq(inventoryCycleProductsTable.productId, record.productId),
-              eq(inventoryCyclesTable.warehouse, record.warehouse),
-            ),
-          ),
-        ));
-
-      const affectedCycleIds = new Set<string>();
-      for (const linked of linkedRows) {
-        affectedCycleIds.add(linked.cycleId);
-        const [latestCount] = await tx.select().from(inventoryRecordsTable)
-          .where(and(
-            eq(inventoryRecordsTable.productId, linked.productId),
-            eq(inventoryRecordsTable.warehouse, linked.warehouse),
-            isNotNull(inventoryRecordsTable.physicalCount),
-          ))
-          .orderBy(desc(inventoryRecordsTable.recordDate), desc(inventoryRecordsTable.createdAt), desc(inventoryRecordsTable.id))
-          .limit(1);
-
-        if (latestCount) {
-          const physicalCount = latestCount.physicalCount!;
-          await tx.update(inventoryCycleProductsTable).set({
-            status: "counted",
-            physicalCount,
-            finalQuantity: physicalCount,
-            countedDate: latestCount.recordDate,
-            countedBy: latestCount.registeredBy,
-            difference: physicalCount - latestCount.previousBalance,
-            inventoryRecordId: latestCount.id,
-            updatedAt: new Date(),
-          }).where(eq(inventoryCycleProductsTable.id, linked.cycleProductId));
-        } else {
-          await tx.update(inventoryCycleProductsTable).set({
-            status: "pending",
-            physicalCount: null,
-            finalQuantity: null,
-            countedDate: null,
-            countedBy: null,
-            difference: null,
-            inventoryRecordId: null,
-            updatedAt: new Date(),
-          }).where(eq(inventoryCycleProductsTable.id, linked.cycleProductId));
-        }
-      }
-
-      for (const cycleId of affectedCycleIds) {
-        const statusCounts = await tx.select({ status: inventoryCycleProductsTable.status, count: count() })
-          .from(inventoryCycleProductsTable)
-          .where(eq(inventoryCycleProductsTable.cycleId, cycleId))
-          .groupBy(inventoryCycleProductsTable.status);
-        const countedProducts = statusCounts
-          .filter(row => row.status === "counted" || row.status === "verified")
-          .reduce((sum, row) => sum + Number(row.count), 0);
-        const withoutMovement = statusCounts
-          .filter(row => row.status === "without_movement")
-          .reduce((sum, row) => sum + Number(row.count), 0);
-        await tx.update(inventoryCyclesTable).set({ countedProducts, withoutMovement, updatedAt: new Date() })
-          .where(eq(inventoryCyclesTable.id, cycleId));
-      }
-      return record;
-    });
-
-    if (!updated) { res.status(404).json({ error: "Registro no encontrado" }); return; }
-    void writeAuditLog({ userId: authedReq.userId, action: "update", resource: "inventory_record", resourceId: id as string, ipAddress: req.ip as string });
-    res.json(updated);
-  })
-);
-
-// ── Delete ────────────────────────────────────────────────────────────────────
-
-router.delete(
-  "/:id",
-  requireAuth,
-  requireRole("supervisor", "admin"),
-  asyncHandler(async (req, res) => {
-    const authedReq = req as AuthenticatedRequest;
-    const { id } = req.params;
-    const deleted = await db.transaction(async (tx) => {
-      const [record] = await tx.delete(inventoryRecordsTable)
-        .where(eq(inventoryRecordsTable.id, id as string)).returning();
-      if (!record) return null;
-
-      const linkedCycleProducts = await tx.select({
-        cycleId: inventoryCycleProductsTable.cycleId,
-        cycleProductId: inventoryCycleProductsTable.id,
-        productId: inventoryCycleProductsTable.productId,
-        warehouse: inventoryCyclesTable.warehouse,
-      })
-        .from(inventoryCycleProductsTable)
-        .innerJoin(inventoryCyclesTable, eq(inventoryCycleProductsTable.cycleId, inventoryCyclesTable.id))
-        .where(and(
-          eq(inventoryCycleProductsTable.inventoryRecordId, record.id),
-          eq(inventoryCyclesTable.status, "active"),
-          eq(inventoryCyclesTable.warehouse, record.warehouse),
-        ));
-
-      const affectedCycleIds = new Set<string>();
-      for (const linked of linkedCycleProducts) {
-        affectedCycleIds.add(linked.cycleId);
-        const [previousCount] = await tx.select().from(inventoryRecordsTable)
-          .where(and(
-            eq(inventoryRecordsTable.productId, linked.productId),
-            eq(inventoryRecordsTable.warehouse, linked.warehouse),
-            isNotNull(inventoryRecordsTable.physicalCount),
-          ))
-          .orderBy(desc(inventoryRecordsTable.recordDate), desc(inventoryRecordsTable.createdAt))
-          .limit(1);
-
-        if (previousCount) {
-          const physicalCount = previousCount.physicalCount!;
-          await tx.update(inventoryCycleProductsTable).set({
-            status: "counted",
-            physicalCount,
-            finalQuantity: physicalCount,
-            countedDate: previousCount.recordDate,
-            countedBy: previousCount.registeredBy,
-            difference: physicalCount - previousCount.previousBalance,
-            inventoryRecordId: previousCount.id,
-            finalUltimoConsumo: previousCount.recordDate,
-            finalBalanceBatchId: null,
-            updatedAt: new Date(),
-          }).where(eq(inventoryCycleProductsTable.id, linked.cycleProductId));
-        } else {
-          await tx.update(inventoryCycleProductsTable).set({
-            status: "pending",
-            physicalCount: null,
-            finalQuantity: null,
-            countedDate: null,
-            countedBy: null,
-            difference: null,
-            inventoryRecordId: null,
-            finalUltimoConsumo: null,
-            finalBalanceBatchId: null,
-            updatedAt: new Date(),
-          }).where(eq(inventoryCycleProductsTable.id, linked.cycleProductId));
-        }
-      }
-
-      for (const cycleId of affectedCycleIds) {
-        const statusCounts = await tx.select({
-          status: inventoryCycleProductsTable.status,
-          count: count(),
-        })
-          .from(inventoryCycleProductsTable)
-          .where(eq(inventoryCycleProductsTable.cycleId, cycleId))
-          .groupBy(inventoryCycleProductsTable.status);
-        const countedProducts = statusCounts
-          .filter(row => row.status === "counted" || row.status === "verified")
-          .reduce((total, row) => total + Number(row.count), 0);
-        const withoutMovement = statusCounts
-          .filter(row => row.status === "without_movement")
-          .reduce((total, row) => total + Number(row.count), 0);
-        await tx.update(inventoryCyclesTable).set({
-          countedProducts,
-          withoutMovement,
-          updatedAt: new Date(),
-        }).where(eq(inventoryCyclesTable.id, cycleId));
-      }
-      return record;
-    });
-    if (!deleted) { res.status(404).json({ error: "Registro no encontrado" }); return; }
-    void writeAuditLog({ userId: authedReq.userId, action: "delete", resource: "inventory_record", resourceId: id as string, ipAddress: req.ip as string });
-    res.json({ message: "Registro eliminado" });
-  })
-);
 
 // ── Template ───────────────────────────────────────────────────────────────────
 
@@ -825,7 +419,337 @@ router.get("/template", requireAuth, asyncHandler(async (_req, res) => {
   res.send(buf);
 }));
 
+// ── Single ────────────────────────────────────────────────────────────────────
+
+router.get("/:id", requireAuth, asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const records = await db.select().from(inventoryRecordsTable)
+    .where(eq(inventoryRecordsTable.id, id as string)).limit(1);
+  if (records.length === 0) { res.status(404).json({ error: "Registro no encontrado" }); return; }
+  const boxes = await db.select().from(inventoryBoxesTable)
+    .where(eq(inventoryBoxesTable.inventoryRecordId, id as string))
+    .orderBy(inventoryBoxesTable.boxNumber);
+  res.json({ ...records[0], boxes });
+}));
+
+// ── Create ────────────────────────────────────────────────────────────────────
+
+router.post(
+  "/",
+  requireAuth,
+  requireRole("supervisor", "admin", "operator"),
+  boxUpload,
+  asyncHandler(async (req, res) => {
+    const authedReq = req as AuthenticatedRequest;
+    const parsed = inventorySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Datos inválidos" });
+      return;
+    }
+    const data = parsed.data;
+
+    let boxEntries: BoxInput[] = [];
+    let physicalCount: number | null = null;
+    try {
+      if (data.boxesData) ({ boxes: boxEntries, netWeight: physicalCount } = parseBoxes(data.boxesData));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+    if (physicalCount === null) {
+      if (data.confirmZero) physicalCount = 0;
+      else if (data.physicalCount) {
+        physicalCount = parseQuantity(data.physicalCount);
+        // Un cero sin confirmar suele ser un formulario con lote o foto pero sin peso.
+        if (physicalCount === null || physicalCount <= 0) physicalCount = null;
+      }
+    }
+    if (physicalCount === null) {
+      res.status(400).json({ error: "Ingresa el peso de al menos una caja. Si no hay producto, marca \"Sin stock\"." });
+      return;
+    }
+    physicalCount = round3(physicalCount);
+
+    const [product] = await db.select({ code: productsTable.code, name: productsTable.name, type: productsTable.type, warehouse: productsTable.warehouse })
+      .from(productsTable).where(eq(productsTable.id, data.productId)).limit(1);
+    if (!product) { res.status(400).json({ error: "El producto seleccionado no existe." }); return; }
+    if (product.warehouse !== data.warehouse) {
+      res.status(400).json({ error: `El producto ${product.code} pertenece al almacén ${product.warehouse}, no a ${data.warehouse}.` });
+      return;
+    }
+    if (data.locationId) {
+      const [location] = await db.select({ id: locationsTable.id }).from(locationsTable)
+        .where(and(eq(locationsTable.id, data.locationId), eq(locationsTable.warehouse, data.warehouse), eq(locationsTable.isActive, true))).limit(1);
+      if (!location) { res.status(400).json({ error: "La ubicación seleccionada no está activa o no pertenece al almacén elegido." }); return; }
+    }
+
+    // El formulario reintenta si se corta la red: si ese envío ya se guardó, se responde con él.
+    const answerIfAlreadySaved = async (): Promise<boolean> => {
+      if (!data.clientRequestId) return false;
+      const [saved] = await db.select().from(inventoryRecordsTable)
+        .where(eq(inventoryRecordsTable.clientRequestId, data.clientRequestId)).limit(1);
+      if (!saved) return false;
+      if (saved.productId !== data.productId || saved.physicalCount !== physicalCount) {
+        res.status(409).json({ error: `Este conteo ya se había guardado con ${saved.physicalCount}. Cierra el formulario y corrígelo desde el historial.` });
+        return true;
+      }
+      const boxes = await db.select().from(inventoryBoxesTable)
+        .where(eq(inventoryBoxesTable.inventoryRecordId, saved.id)).orderBy(inventoryBoxesTable.boxNumber);
+      res.status(200).json({ ...saved, boxes, alreadySaved: true });
+      return true;
+    };
+    if (await answerIfAlreadySaved()) return;
+
+    const files = (req.files ?? {}) as Files;
+    const photoUrls = await uploadBoxPhotos(files, product.code, data.recordDate);
+    let legacyPhotoUrl: string | null = null;
+    if (files["photo"]?.[0]) {
+      try {
+        const file = files["photo"][0]!;
+        await validateMimeType(file.buffer, "image");
+        const ext = "." + (file.mimetype.split("/")[1] ?? "jpg").replace("jpeg", "jpg");
+        const { url } = await uploadFileToDrive(file.buffer, buildInventoryPhotoName(product.code, data.recordDate, 0, ext), file.mimetype);
+        legacyPhotoUrl = url;
+      } catch { logger.warn("Legacy photo upload failed"); }
+    }
+    const photoWarnings = photoUrls.filter((url, i) => url === null && files[`photo${i}`]?.[0]).length;
+
+    const id = generateId();
+    try {
+      const { created, boxes, replaced } = await db.transaction(async (tx) => {
+        const cycle = await lockActiveCycle(tx, data.warehouse);
+        const balance = (await loadLatestBalances(tx, data.warehouse)).get(balanceKey(product.type, product.code));
+
+        let cycleProduct: { status: string } | undefined;
+        if (cycle) {
+          [cycleProduct] = await tx.select({ status: inventoryCycleProductsTable.status }).from(inventoryCycleProductsTable)
+            .where(and(eq(inventoryCycleProductsTable.cycleId, cycle.id), eq(inventoryCycleProductsTable.productId, data.productId))).limit(1);
+          if (!cycleProduct) {
+            // Producto creado después de iniciar el ciclo.
+            await tx.insert(inventoryCycleProductsTable).values({
+              id: generateId(), cycleId: cycle.id, productId: data.productId,
+              initialQuantity: balance?.quantity ?? null, initialUltimoConsumo: balance?.ultimoConsumo ?? null,
+              initialBalanceBatchId: balance?.batchId ?? null,
+            });
+          }
+        }
+
+        // Si NOW reportó consumo después del conteo, las partes anteriores ya no valen.
+        const mode = data.countMode ?? (cycleProduct?.status === "consumption_alert" ? "replace" : "add");
+        const replacedCount = mode === "replace"
+          ? await supersedeCounts(tx, { productId: data.productId, warehouse: data.warehouse, cycleId: cycle?.id ?? null, recordDate: data.recordDate })
+          : 0;
+
+        const roundRows = await tx.execute(sql`SELECT id FROM inventory_rounds WHERE warehouse = ${data.warehouse} AND status = 'active' LIMIT 1`);
+        const roundId = (roundRows.rows as { id: string }[])[0]?.id ?? null;
+
+        const [record] = await tx.insert(inventoryRecordsTable).values({
+          id,
+          roundId,
+          cycleId: cycle?.id ?? null,
+          clientRequestId: data.clientRequestId ?? null,
+          warehouse: data.warehouse,
+          productId: data.productId,
+          recordDate: data.recordDate,
+          responsible: data.responsible || null,
+          // Manda el saldo del servidor; el del formulario pudo quedar desactualizado.
+          previousBalance: balance?.quantity ?? parseQuantity(data.previousBalance ?? "0") ?? 0,
+          finalBalance: physicalCount!,
+          physicalCount,
+          photoUrl: photoUrls[0] ?? legacyPhotoUrl,
+          location: data.location || null,
+          locationId: data.locationId ?? null,
+          missingLabel: data.missingLabel,
+          notes: data.notes,
+          registeredBy: authedReq.userId,
+        }).returning();
+
+        const boxRows = boxEntries.flatMap((box, i) => !box.weight && !box.lot && !photoUrls[i] ? [] : [{
+          id: generateId(), inventoryRecordId: id, boxNumber: i + 1,
+          weight: box.weight || null, tare: box.tare || null, lot: box.lot || null, photoUrl: photoUrls[i] ?? null,
+        }]);
+        if (boxRows.length) await tx.insert(inventoryBoxesTable).values(boxRows);
+
+        if (cycle) {
+          await recalcCycleProduct(tx, cycle.id, data.productId, { balance });
+          await refreshCycleCounters(tx, cycle.id);
+        }
+        return { created: record!, boxes: boxRows, replaced: replacedCount };
+      });
+
+      void writeAuditLog({
+        userId: authedReq.userId, action: "create", resource: "inventory_record", resourceId: id,
+        details: { ...auditSnapshot(created), replacedRecords: replaced }, ipAddress: req.ip as string,
+      });
+      res.status(201).json({ ...created, boxes, replaced, ...(photoWarnings > 0 ? { photoWarnings } : {}) });
+    } catch (err) {
+      // Dos envíos simultáneos del mismo formulario: el segundo choca con el índice único.
+      if (isUniqueViolation(err) && await answerIfAlreadySaved()) return;
+      throw err;
+    }
+  })
+);
+
+// ── Update ────────────────────────────────────────────────────────────────────
+
+router.put(
+  "/:id",
+  requireAuth,
+  requireRole("supervisor", "admin", "operator"),
+  boxUpload,
+  asyncHandler(async (req, res) => {
+    const id = req.params.id as string;
+    const authedReq = req as AuthenticatedRequest;
+    const parsed = inventoryUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Datos inválidos" });
+      return;
+    }
+    const { boxesData, physicalCount: physicalText, previousBalance: balanceText, ...fields } = parsed.data;
+
+    const [existing] = await db.select().from(inventoryRecordsTable).where(eq(inventoryRecordsTable.id, id)).limit(1);
+    if (!existing) { res.status(404).json({ error: "Registro no encontrado" }); return; }
+    if (existing.supersededAt) {
+      res.status(409).json({ error: "Este registro fue reemplazado por un reconteo y ya no se edita." });
+      return;
+    }
+    if (fields.warehouse && fields.warehouse !== existing.warehouse) {
+      res.status(400).json({ error: "No se puede mover un conteo a otro almacén. Elimínalo y regístralo de nuevo." });
+      return;
+    }
+
+    let previousBalance = existing.previousBalance;
+    if (balanceText !== undefined && balanceText !== "") {
+      const value = parseQuantity(balanceText);
+      if (value === null) { res.status(400).json({ error: "El saldo del sistema no es un número válido." }); return; }
+      if (value !== existing.previousBalance && authedReq.userRole === "operator") {
+        res.status(403).json({ error: "Solo un supervisor puede cambiar el saldo del sistema de un conteo." });
+        return;
+      }
+      previousBalance = value;
+    }
+
+    const productId = fields.productId ?? existing.productId;
+    const [product] = await db.select({ code: productsTable.code, warehouse: productsTable.warehouse })
+      .from(productsTable).where(eq(productsTable.id, productId)).limit(1);
+    if (productId !== existing.productId && product?.warehouse !== existing.warehouse) {
+      res.status(400).json({ error: "El producto elegido no pertenece al almacén de este conteo." });
+      return;
+    }
+    if (fields.locationId) {
+      const [location] = await db.select({ id: locationsTable.id }).from(locationsTable)
+        .where(and(eq(locationsTable.id, fields.locationId), eq(locationsTable.warehouse, existing.warehouse), eq(locationsTable.isActive, true))).limit(1);
+      if (!location) { res.status(400).json({ error: "La ubicación seleccionada no está activa o no pertenece al almacén elegido." }); return; }
+    }
+
+    let boxEntries: BoxInput[] | undefined;
+    let physicalCount: number | null = existing.physicalCount;
+    try {
+      const boxes = boxesData !== undefined ? parseBoxes(boxesData) : undefined;
+      boxEntries = boxes?.boxes;
+      if (boxes && boxes.netWeight !== null) physicalCount = boxes.netWeight;
+      else if (physicalText !== undefined) {
+        physicalCount = parseQuantity(physicalText);
+        if (physicalCount === null || physicalCount < 0) throw new Error("El conteo físico no es un número válido.");
+      } else if (boxes) throw new Error("Ingresa el peso de las cajas o el conteo físico.");
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const files = (req.files ?? {}) as Files;
+    const productLabel = product?.code ?? productId;
+    const dateForPhoto = fields.recordDate ?? existing.recordDate;
+    const boxPhotoUrls = boxEntries ? await uploadBoxPhotos(files, productLabel, dateForPhoto) : [];
+    const photoWarnings = boxPhotoUrls.filter((url, i) => url === null && files[`photo${i}`]?.[0]).length;
+
+    try {
+      const updated = await db.transaction(async (tx) => {
+        // Se bloquea el ciclo primero, igual que al registrar, y se vuelve a comprobar que siga abierto.
+        const cycle = existing.cycleId ? await lockCycle(tx, existing.cycleId) : undefined;
+        if (cycle && cycle.status !== "active") throw new CountError(409, "El ciclo de este conteo está cerrado y ya no se puede modificar.");
+
+        const [record] = await tx.update(inventoryRecordsTable).set({
+          ...fields, previousBalance, physicalCount, finalBalance: physicalCount ?? existing.finalBalance, updatedAt: new Date(),
+        }).where(and(eq(inventoryRecordsTable.id, id), isNull(inventoryRecordsTable.supersededAt))).returning();
+        if (!record) throw new CountError(409, "El registro cambió mientras lo editabas. Actualiza la página.");
+
+        if (boxEntries) {
+          const currentBoxes = await tx.select().from(inventoryBoxesTable).where(eq(inventoryBoxesTable.inventoryRecordId, id));
+          const boxesByNumber = new Map(currentBoxes.map(box => [box.boxNumber, box]));
+          await tx.delete(inventoryBoxesTable).where(eq(inventoryBoxesTable.inventoryRecordId, id));
+          const replacementBoxes = boxEntries.flatMap((box, index) => {
+            const current = box.sourceBoxNumber ? boxesByNumber.get(box.sourceBoxNumber) : undefined;
+            const savedPhoto = boxPhotoUrls[index] || (box.removePhoto ? null : current?.photoUrl ?? null);
+            if (!box.weight && !box.lot && !savedPhoto) return [];
+            return [{
+              id: generateId(), inventoryRecordId: id, boxNumber: index + 1,
+              weight: box.weight || null, tare: box.tare || null, lot: box.lot || null, photoUrl: savedPhoto,
+            }];
+          });
+          if (replacementBoxes.length) await tx.insert(inventoryBoxesTable).values(replacementBoxes);
+        }
+
+        if (cycle) {
+          for (const affected of new Set([existing.productId, record.productId])) await recalcCycleProduct(tx, cycle.id, affected);
+          await refreshCycleCounters(tx, cycle.id);
+        }
+        return record;
+      });
+
+      const before = auditSnapshot(existing);
+      const after = auditSnapshot(updated);
+      const changes = Object.fromEntries((Object.keys(before) as (keyof typeof before)[])
+        .filter(key => (before[key] ?? "") !== (after[key] ?? ""))
+        .map(key => [key, { before: before[key], after: after[key] }]));
+      void writeAuditLog({ userId: authedReq.userId, action: "update", resource: "inventory_record", resourceId: id, details: { changes }, ipAddress: req.ip as string });
+      res.json({ ...updated, ...(photoWarnings > 0 ? { photoWarnings } : {}) });
+    } catch (err) {
+      if (err instanceof CountError) { res.status(err.status).json({ error: err.message }); return; }
+      throw err;
+    }
+  })
+);
+
+// ── Delete ────────────────────────────────────────────────────────────────────
+
+router.delete(
+  "/:id",
+  requireAuth,
+  requireRole("supervisor", "admin"),
+  asyncHandler(async (req, res) => {
+    const authedReq = req as AuthenticatedRequest;
+    const id = req.params.id as string;
+    const [existing] = await db.select().from(inventoryRecordsTable).where(eq(inventoryRecordsTable.id, id)).limit(1);
+    if (!existing) { res.status(404).json({ error: "Registro no encontrado" }); return; }
+    const boxes = await db.select().from(inventoryBoxesTable).where(eq(inventoryBoxesTable.inventoryRecordId, id));
+    try {
+      await db.transaction(async (tx) => {
+        const cycle = existing.cycleId ? await lockCycle(tx, existing.cycleId) : undefined;
+        if (cycle && cycle.status !== "active") throw new CountError(409, "El ciclo de este conteo está cerrado y ya no se puede modificar.");
+        await tx.delete(inventoryRecordsTable).where(eq(inventoryRecordsTable.id, id));
+        if (cycle) {
+          await recalcCycleProduct(tx, cycle.id, existing.productId);
+          await refreshCycleCounters(tx, cycle.id);
+        }
+      });
+    } catch (err) {
+      if (err instanceof CountError) { res.status(err.status).json({ error: err.message }); return; }
+      throw err;
+    }
+    void writeAuditLog({
+      userId: authedReq.userId, action: "delete", resource: "inventory_record", resourceId: id,
+      details: { deleted: auditSnapshot(existing), boxes: boxes.map(({ boxNumber, weight, tare, lot }) => ({ boxNumber, weight, tare, lot })) },
+      ipAddress: req.ip as string,
+    });
+    res.json({ message: "Registro eliminado" });
+  })
+);
+
 // ── Import ─────────────────────────────────────────────────────────────────────
+// El archivo es el conteo completo de los productos que contiene: las filas del
+// mismo producto se suman y reemplazan lo contado antes. Así, subir dos veces el
+// mismo archivo no duplica cantidades.
 
 const uploadImport = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
@@ -842,7 +766,8 @@ router.post(
 
     const authedReq = req as AuthenticatedRequest;
     const defaultWarehouse = (req.query.warehouse as string) || (req.body.warehouse as string) || "General";
-    const defaultDate = (req.query.date as string) || new Date().toISOString().slice(0, 10);
+    const recordDate = (req.query.date as string) || todayPeru();
+    if (!isIsoDate(recordDate)) { res.status(400).json({ error: "La fecha del conteo no es válida." }); return; }
 
     let rawRows: Record<string, unknown>[];
     try {
@@ -853,29 +778,20 @@ router.post(
     }
 
     const headers = normalizeHeaders(rawRows);
-    const required = ["codigo", "cantidad_fisica"];
-    const missingCols = required.filter((col) => !headers.includes(col));
+    const missingCols = ["codigo", "cantidad_fisica"].filter((col) => !headers.includes(col));
     if (missingCols.length > 0) {
-      res.status(400).json({
-        error: `Columnas requeridas faltantes: ${missingCols.join(", ")}`,
-        missing: missingCols,
-      });
+      res.status(400).json({ error: `Columnas requeridas faltantes: ${missingCols.join(", ")}`, missing: missingCols });
       return;
     }
 
-    const normalizedRows = rawRows.map((row) => {
-      const n: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(row))
-        n[k.toLowerCase().trim().replace(/\\s+/g, "_")] = v;
-      return n;
-    });
+    const normalizedRows = rawRows.map((row) => Object.fromEntries(
+      Object.entries(row).map(([k, v]) => [k.toLowerCase().trim().replace(/\s+/g, "_"), v]),
+    ) as Record<string, unknown>);
 
-    // Pre-load product map
     const allCodes = [...new Set(normalizedRows.map(r => String(r.codigo ?? "").trim()).filter(Boolean))];
-    // Load product map for all codes
-    const productMap = new Map<string, Array<{ id: string; code: string; name: string; unit: string; warehouse: string; type: string | null }>>();
+    const productMap = new Map<string, Array<{ id: string; code: string; name: string; warehouse: string; type: string | null }>>();
     if (allCodes.length > 0) {
-      const products = await db.select({ id: productsTable.id, code: productsTable.code, name: productsTable.name, unit: productsTable.unit, warehouse: productsTable.warehouse, type: productsTable.type })
+      const products = await db.select({ id: productsTable.id, code: productsTable.code, name: productsTable.name, warehouse: productsTable.warehouse, type: productsTable.type })
         .from(productsTable)
         .where(inArray(productsTable.code, allCodes));
       for (const p of products) {
@@ -884,10 +800,10 @@ router.post(
       }
     }
 
-    const inserted: Array<{ code: string; productName: string; quantity: string; }> = [];
+    const inserted: Array<{ code: string; productName: string; quantity: string }> = [];
     const errors: Array<{ row: number; code: string; error: string }> = [];
-    const recordsToCreate: Array<{
-      warehouse: string; productId: string; recordDate: string; physicalCount: number;
+    const rowsToCreate: Array<{
+      warehouse: string; productId: string; code: string; type: string | null; physicalCount: number;
       location: string | null; notes: string | null; boxWeight: string | null; boxLot: string | null;
     }> = [];
 
@@ -902,16 +818,13 @@ router.post(
         errors.push({ row: rowNum, code: "(vacío)", error: "El campo 'codigo' es obligatorio" });
         continue;
       }
-
       if (rowWarehouse === "all") {
         errors.push({ row: rowNum, code, error: "Indica el almacén en cada fila cuando la vista está en Todos los almacenes" });
         continue;
       }
 
       const candidates = productMap.get(`${rowWarehouse.toLowerCase()}::${code.toLowerCase()}`) ?? [];
-      const matches = rowType
-        ? candidates.filter(p => (p.type ?? "").toUpperCase() === rowType)
-        : candidates;
+      const matches = rowType ? candidates.filter(p => (p.type ?? "").toUpperCase() === rowType) : candidates;
       if (matches.length === 0) {
         errors.push({ row: rowNum, code, error: `Producto no encontrado en el almacén ${rowWarehouse}${rowType ? ` con tipo ${rowType}` : ""}` });
         continue;
@@ -922,110 +835,88 @@ router.post(
       }
       const product = matches[0]!;
 
-      const qtyStr = String(row.cantidad_fisica ?? "").trim().replace(",", ".");
-      const qty = parseFloat(qtyStr);
-      if (!qtyStr || isNaN(qty) || qty < 0) {
-        errors.push({ row: rowNum, code, error: "La 'cantidad_fisica' debe ser un número válido mayor o igual a 0" });
+      const quantity = parseQuantity(row.cantidad_fisica);
+      if (quantity === null || quantity < 0) {
+        errors.push({ row: rowNum, code, error: `Cantidad no reconocida: "${String(row.cantidad_fisica ?? "")}". Escribe solo el número, por ejemplo 1470.50` });
+        continue;
+      }
+      const boxText = String(row.peso_caja ?? "").trim();
+      const boxWeight = boxText ? parseQuantity(row.peso_caja) : null;
+      if (boxText && (boxWeight === null || boxWeight < 0)) {
+        errors.push({ row: rowNum, code, error: `Peso de caja no reconocido: "${boxText}"` });
         continue;
       }
 
-      recordsToCreate.push({
-        warehouse: rowWarehouse,
+      rowsToCreate.push({
+        warehouse: product.warehouse,
         productId: product.id,
-        recordDate: defaultDate,
-        physicalCount: qty,
+        code: product.code,
+        type: product.type,
+        physicalCount: round3(quantity),
         location: String(row.ubicacion ?? "").trim() || null,
         notes: String(row.observaciones ?? "").trim() || null,
-        boxWeight: String(row.peso_caja ?? "").trim() || null,
+        boxWeight: boxWeight === null ? null : String(boxWeight),
         boxLot: String(row.lote_caja ?? "").trim() || null,
       });
-
-      inserted.push({
-        code: product.code,
-        productName: product.name,
-        quantity: qtyStr,
-      });
+      inserted.push({ code: product.code, productName: product.name, quantity: String(round3(quantity)) });
     }
 
-    // Actually create records in DB
-    let createdCount = 0;
-    if (recordsToCreate.length > 0) {
+    // Si un producto tiene una fila con error, no se reemplaza su conteo con un total incompleto.
+    const failedCodes = new Set(errors.map(e => e.code.toLowerCase()));
+    const complete = rowsToCreate.filter(row => !failedCodes.has(row.code.toLowerCase()));
+    for (const code of new Set(rowsToCreate.filter(row => failedCodes.has(row.code.toLowerCase())).map(row => row.code))) {
+      errors.push({ row: 0, code, error: "No se importó ninguna fila de este producto porque otra de sus filas tiene un error" });
+    }
+
+    let replaced = 0;
+    if (complete.length > 0) {
+      const [author] = await db.select({ name: usersTable.name }).from(usersTable).where(eq(usersTable.id, authedReq.userId)).limit(1);
       await db.transaction(async (tx) => {
-        for (const rec of recordsToCreate) {
-          const id = generateId();
-          const physicalCount = String(rec.physicalCount);
-          await tx.insert(inventoryRecordsTable).values({
-            id,
-            warehouse: rec.warehouse,
-            productId: rec.productId,
-            recordDate: rec.recordDate,
-            responsible: authedReq.userId,
-            previousBalance: "0",
-            physicalCount,
-            finalBalance: physicalCount,
-            location: rec.location,
-            notes: rec.notes,
-            registeredBy: authedReq.userId,
-          } as any);
-
-          if (rec.boxWeight || rec.boxLot) {
-            await tx.insert(inventoryBoxesTable).values({
-              id: generateId(),
-              inventoryRecordId: id,
-              boxNumber: 1,
-              weight: rec.boxWeight,
-              lot: rec.boxLot,
-            });
+        for (const warehouse of [...new Set(complete.map(row => row.warehouse))].sort()) {
+          const rows = complete.filter(row => row.warehouse === warehouse);
+          const cycle = await lockActiveCycle(tx, warehouse);
+          const balances = await loadLatestBalances(tx, warehouse);
+          const productIds = [...new Set(rows.map(row => row.productId))];
+          for (const productId of productIds) {
+            replaced += await supersedeCounts(tx, { productId, warehouse, cycleId: cycle?.id ?? null, recordDate });
           }
+          const records = rows.map(row => ({
+            id: generateId(), warehouse, cycleId: cycle?.id ?? null, productId: row.productId, recordDate,
+            responsible: author?.name ?? null,
+            previousBalance: balances.get(balanceKey(row.type, row.code))?.quantity ?? 0,
+            physicalCount: row.physicalCount, finalBalance: row.physicalCount,
+            location: row.location, notes: row.notes, registeredBy: authedReq.userId,
+          }));
+          await tx.insert(inventoryRecordsTable).values(records);
+          const boxes = rows.flatMap((row, i) => row.boxWeight || row.boxLot
+            ? [{ id: generateId(), inventoryRecordId: records[i]!.id, boxNumber: 1, weight: row.boxWeight, lot: row.boxLot }] : []);
+          if (boxes.length) await tx.insert(inventoryBoxesTable).values(boxes);
 
-          // Auto-update cycle progress
-          try {
-            const [activeCycle] = await tx.select({ id: inventoryCyclesTable.id })
-              .from(inventoryCyclesTable)
-              .where(and(
-                eq(inventoryCyclesTable.warehouse, rec.warehouse),
-                eq(inventoryCyclesTable.status, "active")
-              ))
-              .orderBy(desc(inventoryCyclesTable.createdAt))
-              .limit(1);
-
-            if (activeCycle) {
-              const [existingCp] = await tx.select({ id: inventoryCycleProductsTable.id })
-                .from(inventoryCycleProductsTable)
-                .where(and(
-                  eq(inventoryCycleProductsTable.cycleId, activeCycle.id),
-                  eq(inventoryCycleProductsTable.productId, rec.productId)
-                ))
-                .limit(1);
-
-              if (existingCp) {
-                await tx.update(inventoryCycleProductsTable)
-                  .set({
-                    status: "counted",
-                    physicalCount: rec.physicalCount,
-                    finalQuantity: rec.physicalCount,
-                    countedDate: rec.recordDate,
-                    countedBy: authedReq.userId,
-                    inventoryRecordId: id,
-                    updatedAt: new Date(),
-                  })
-                  .where(eq(inventoryCycleProductsTable.id, existingCp.id));
-              }
+          if (cycle) {
+            for (const productId of productIds) {
+              const row = rows.find(r => r.productId === productId)!;
+              const balance = balances.get(balanceKey(row.type, row.code));
+              await tx.insert(inventoryCycleProductsTable).values({
+                id: generateId(), cycleId: cycle.id, productId,
+                initialQuantity: balance?.quantity ?? null, initialUltimoConsumo: balance?.ultimoConsumo ?? null,
+                initialBalanceBatchId: balance?.batchId ?? null,
+              }).onConflictDoNothing();
+              await recalcCycleProduct(tx, cycle.id, productId, { balance });
             }
-          } catch { /* cycle update is best-effort */ }
-
-          createdCount++;
+            await refreshCycleCounters(tx, cycle.id);
+          }
         }
       });
     }
 
-    void writeAuditLog({ userId: authedReq.userId, action: "create", resource: "inventory_import", details: { inserted: createdCount, errors: errors.length }, ipAddress: req.ip as string });
+    void writeAuditLog({ userId: authedReq.userId, action: "create", resource: "inventory_import", details: { inserted: complete.length, replaced, errors: errors.length }, ipAddress: req.ip as string });
 
     res.json({
-      inserted: createdCount,
+      inserted: complete.length,
+      replaced,
       errors,
       total: normalizedRows.length,
-      data: inserted,
+      data: inserted.filter(row => !failedCodes.has(row.code.toLowerCase())),
     });
   })
 );

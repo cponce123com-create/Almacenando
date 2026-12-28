@@ -9,6 +9,7 @@ import { z } from "zod/v4";
 import { asyncHandler } from "../lib/async-handler.js";
 import { destructiveActionLimiter } from "../lib/rate-limit.js";
 import { generateId } from "../lib/id.js";
+import { todayPeru } from "../lib/date.js";
 import { parseExcelBuffer } from "../lib/excel-parser.js";
 
 /**
@@ -152,7 +153,7 @@ router.post(
       return n;
     });
 
-    const todayDate = new Date().toISOString().slice(0, 10);
+    const todayDate = todayPeru();
     const batchId = generateId();
     const userId = req.userId;
     let inserted = 0;
@@ -231,7 +232,7 @@ router.post(
               COALESCE(SUM(ir.physical_count), 0) AS total_physical,
               COUNT(ir.id)::int AS record_count
             FROM inventory_records ir
-            WHERE ir.round_id = ${activeRound.id}
+            WHERE ir.round_id = ${activeRound.id} AND ir.superseded_at IS NULL
           `);
               const row = statsResult.rows[0] || {};
           await db.update(inventoryRoundsTable)
@@ -254,7 +255,7 @@ router.post(
           id: generateId(),
           warehouse: w,
           roundNumber: nextNum,
-          balanceDate: new Date().toISOString().slice(0, 10),
+          balanceDate: todayPeru(),
           status: "active",
           startedAt: new Date(),
         });

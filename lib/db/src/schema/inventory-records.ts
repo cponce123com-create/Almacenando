@@ -1,9 +1,10 @@
-import { pgTable, text, timestamp, doublePrecision, date, boolean, index } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, doublePrecision, date, boolean, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 import { productsTable } from "./products";
 import { usersTable } from "./users";
 import { locationsTable } from "./locations";
+import { inventoryCyclesTable } from "./inventory-cycles";
 
 export const inventoryRecordsTable = pgTable(
   "inventory_records",
@@ -22,6 +23,12 @@ export const inventoryRecordsTable = pgTable(
     location: text("location"),
     locationId: text("location_id").references(() => locationsTable.id),
     roundId: text("round_id"),
+    /** Ciclo de conteo al que pertenece. Null = conteo fuera de ciclo. */
+    cycleId: text("cycle_id").references(() => inventoryCyclesTable.id, { onDelete: "set null" }),
+    /** Fecha en que un "Recontar desde cero" reemplazó este registro. Null = vigente. */
+    supersededAt: timestamp("superseded_at"),
+    /** Identificador del formulario; evita guardar dos veces el mismo conteo. */
+    clientRequestId: text("client_request_id"),
     missingLabel: boolean("missing_label").default(false),
     notes: text("notes"),
     registeredBy: text("registered_by").notNull().references(() => usersTable.id),
@@ -31,6 +38,8 @@ export const inventoryRecordsTable = pgTable(
   (t) => [
     index("inv_records_warehouse_date_idx").on(t.warehouse, t.recordDate),
     index("inv_records_product_date_idx").on(t.productId, t.recordDate),
+    index("inv_records_cycle_product_idx").on(t.cycleId, t.productId),
+    uniqueIndex("inv_records_client_request_uniq").on(t.clientRequestId),
   ]
 );
 

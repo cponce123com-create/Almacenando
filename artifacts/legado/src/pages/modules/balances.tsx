@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppLayout } from "@/components/layout/AppLayout";
@@ -71,7 +72,7 @@ interface NowPreview {
   rows: Array<{ warehouse: string; code: string; productDescription: string; shortDescription?: string; unit: string; quantity: string; locationSummary?: string; zoneSummary?: string; ultimoConsumo?: string | null }>;
 }
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 const emptyForm = (warehouse: string) => ({
   warehouse,

@@ -9,6 +9,7 @@ import {
 import { count, sql, and, gte, lte, eq, desc, asc, ilike, or, inArray } from "drizzle-orm";
 import { requireAuth, requireRole } from "../lib/auth.js";
 import { asyncHandler } from "../lib/async-handler.js";
+import { groupCounts, round3, type CountGroup } from "../lib/inventory-count.js";
 
 import { z } from "zod/v4";
 
@@ -25,6 +26,31 @@ function fmtDate(d: string | null | undefined): string {
   if (parts.length !== 3) return d;
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
+
+const CYCLE_STATUS_LABELS: Record<string, string> = {
+  pending: "Pendiente", assigned: "Asignado", counted: "Conteado", verified: "Verificado",
+  consumption_alert: "Consumo posterior al conteo", without_movement: "Sin Movimiento", skipped: "Saltado",
+};
+
+/**
+ * Columnas de cada pesaje. La diferencia es la del producto completo: comparar
+ * una sola parte contra todo el saldo mostraría faltantes que no existen.
+ */
+function countColumns(record: typeof inventoryRecordsTable.$inferSelect, groups: Map<string, CountGroup>) {
+  const group = groups.get(record.id);
+  return {
+    "Saldo Sistema": Number(record.previousBalance ?? 0),
+    "Cantidad Física": record.physicalCount,
+    "Partes del Conteo": group?.parts ?? null,
+    "Total Contado": group?.total ?? null,
+    "Diferencia del Producto": group?.difference ?? null,
+    "Vigente": record.supersededAt ? "No (recontado)" : "Sí",
+  };
+}
+
+/** Saldo del sistema contra el que se comparó el conteo. */
+const balanceAtCount = (cp: { physicalCount: number | null; difference: number | null }) =>
+  cp.physicalCount !== null && cp.difference !== null ? round3(cp.physicalCount - cp.difference) : null;
 
 /** Convierte string ISO a Date object (o null si está vacío) */
 function toDate(d: string | null | undefined): Date | null {
@@ -91,6 +117,7 @@ router.get("/inventory", requireAuth, asyncHandler(async (req, res) => {
     productCode: productsTable.code,
     productName: productsTable.name,
     unit: productsTable.unit,
+    record: inventoryRecordsTable,
     recordDate: inventoryRecordsTable.recordDate,
     previousBalance: inventoryRecordsTable.previousBalance,
     physicalCount: inventoryRecordsTable.physicalCount,
@@ -117,8 +144,17 @@ router.get("/inventory", requireAuth, asyncHandler(async (req, res) => {
     if (row.last_consumption_date) lcMap.set(row.product_id, row.last_consumption_date);
   }
 
-  res.json(records.map(r => ({
+  // Se calcula con todos los registros del producto: un filtro de fechas podría dejar partes fuera.
+  const productIds = [...new Set(records.map(r => r.productId))];
+  const groups = groupCounts(productIds.length > 0
+    ? await db.select().from(inventoryRecordsTable).where(inArray(inventoryRecordsTable.productId, productIds)) : []);
+
+  res.json(records.map(({ record, ...r }) => ({
     ...r,
+    supersededAt: record.supersededAt,
+    countTotal: groups.get(record.id)?.total ?? null,
+    countParts: groups.get(record.id)?.parts ?? 0,
+    countDifference: groups.get(record.id)?.difference ?? null,
     lastConsumptionDate: r.productId ? (lcMap.get(r.productId) ?? null) : null,
     operario: r.registeredByName ?? r.registeredByEmail ?? "",
   })));
@@ -279,6 +315,7 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
 
   if (type === "inventory") {
     const records = await db.select({
+      record: inventoryRecordsTable,
       productId: inventoryRecordsTable.productId,
       productCode: productsTable.code,
       productName: productsTable.name,
@@ -306,24 +343,22 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
     for (const row of lcRows.rows as { product_id: string; last_consumption_date: string | null }[]) {
       if (row.last_consumption_date) lcMapRep.set(row.product_id, row.last_consumption_date);
     }
+    const exportGroups = groupCounts(records.map(r => r.record));
     data = records.map(r => {
-      const saldoSistema = Number(r.previousBalance ?? 0) || 0;
-      const saldoFisico = r.physicalCount != null ? (Number(r.physicalCount) || 0) : null;
-      const diferencia = saldoFisico != null ? saldoFisico - saldoSistema : null;
+      const diferencia = exportGroups.get(r.record.id)?.difference ?? null;
       const operario = r.registeredByName ?? r.registeredByEmail ?? r.registeredBy ?? "";
       let estado = "";
-      if (saldoFisico != null) {
-        if (Math.abs(diferencia ?? 0) < 0.001) estado = "Cuadrado";
-        else if ((diferencia ?? 0) > 0) estado = "Sobrante";
+      if (r.record.supersededAt) estado = "Recontado";
+      else if (diferencia != null) {
+        if (Math.abs(diferencia) < 0.01) estado = "Cuadrado";
+        else if (diferencia > 0) estado = "Sobrante";
         else estado = "Faltante";
       }
       return {
         "Código": r.productCode,
         "Producto": r.productName,
         "Fecha": fmtDate(r.recordDate),
-        "Saldo Sistema": saldoSistema,
-        "Saldo Físico": saldoFisico ?? "",
-        "Diferencia": diferencia ?? "",
+        ...countColumns(r.record, exportGroups),
         "Estado": estado,
         "Últ. Consumo": r.productId ? fmtDate(lcMapRep.get(r.productId)) : "",
         "Operario": operario,
@@ -457,46 +492,20 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
     // ── Sheet 1: Diferencias ─────────────────────────────────────────────
     const dataDiff = cycleProducts.map(r => {
       const diff = r.cp.difference;
-      const statusLabels: Record<string, string> = {
-        pending: "Pendiente",
-        counted: "Conteado",
-        verified: "Verificado",
-        without_movement: "Sin Movimiento",
-        skipped: "Saltado",
-      };
       return {
         "Código": r.product.code,
         "Producto": r.product.name,
         "UM": r.product.unit,
         "Saldo Inicial": r.cp.initialQuantity,        // number | null
+        "Saldo al Contar": balanceAtCount(r.cp),       // number | null
         "Conteo Físico": r.cp.physicalCount,           // number | null
         "Diferencia": diff,                              // number | null
-        "Estado": statusLabels[r.cp.status] ?? r.cp.status,
+        "Estado": CYCLE_STATUS_LABELS[r.cp.status] ?? r.cp.status,
         "Últ. Consumo": toDate(r.cp.initialUltimoConsumo),
         "Notas / Observaciones": r.cp.notes ?? "",
       };
     });
 
-    // ── Sheet 2: Detalle de tomas ────────────────────────────────────────
-    const dataDetail = inventoryRecords.map(r => {
-      const saldoSistema = Number(r.record.previousBalance ?? 0);
-      const saldoFisico = r.record.physicalCount != null ? Number(r.record.physicalCount) : null;
-      const diferencia = saldoFisico != null ? saldoFisico - saldoSistema : null;
-      return {
-        "Código": r.product.code,
-        "Producto": r.product.name,
-        "UM": r.product.unit,
-        "Fecha": toDate(r.record.recordDate),            // Date | null
-        "Almacén": r.record.warehouse,
-        "Saldo Sistema": saldoSistema,                 // number
-        "Cantidad Física": saldoFisico,                // number | null
-        "Diferencia": diferencia,                       // number | null
-        "Ubicación": r.record.location ?? "",
-        "Observaciones": r.record.notes ?? "",
-      };
-    });
-
-    // ── Sheet 3: Movimiento general (todos los inventarios del almacén) ──
     const allInventoryRecords = await db.select({
       record: inventoryRecordsTable,
       product: productsTable,
@@ -505,20 +514,31 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
       .innerJoin(productsTable, eq(inventoryRecordsTable.productId, productsTable.id))
       .where(eq(productsTable.warehouse, warehouse))
       .orderBy(productsTable.code, asc(inventoryRecordsTable.recordDate));
+    const recordGroups = groupCounts(allInventoryRecords.map(r => r.record));
 
-    const dataGeneral = allInventoryRecords.map(r => {
-      const saldoSistema = Number(r.record.previousBalance ?? 0);
-      const saldoFisico = r.record.physicalCount != null ? Number(r.record.physicalCount) : null;
-      const diferencia = saldoFisico != null ? saldoFisico - saldoSistema : null;
+    // ── Sheet 2: Detalle de tomas ────────────────────────────────────────
+    const dataDetail = inventoryRecords.map(r => {
       return {
         "Código": r.product.code,
         "Producto": r.product.name,
         "UM": r.product.unit,
         "Fecha": toDate(r.record.recordDate),            // Date | null
         "Almacén": r.record.warehouse,
-        "Saldo Sistema": saldoSistema,                 // number
-        "Cantidad Física": saldoFisico,                // number | null
-        "Diferencia": diferencia,                       // number | null
+        ...countColumns(r.record, recordGroups),
+        "Ubicación": r.record.location ?? "",
+        "Observaciones": r.record.notes ?? "",
+      };
+    });
+
+    // ── Sheet 3: Movimiento general (todos los inventarios del almacén) ──
+    const dataGeneral = allInventoryRecords.map(r => {
+      return {
+        "Código": r.product.code,
+        "Producto": r.product.name,
+        "UM": r.product.unit,
+        "Fecha": toDate(r.record.recordDate),            // Date | null
+        "Almacén": r.record.warehouse,
+        ...countColumns(r.record, recordGroups),
         "Ubicación": r.record.location ?? "",
         "Responsable": r.record.responsible ?? "",
         "Observaciones": r.record.notes ?? "",
@@ -621,8 +641,8 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
   // ── Sheet 1: Resumen Consolidado ──
   // UNA fila por producto — datos consolidados de TODOS los ciclos seleccionados
   // Saldo Inicial = del primer ciclo (el más antiguo)
-  // Conteo Físico = del ÚLTIMO registro de inventario real (inventory_records)
-  // Diferencia = ConteoFísico - SaldoInicial
+  // Conteo Físico = del ciclo seleccionado más reciente en que se contó (suma de sus partes)
+  // Diferencia = ConteoFísico - Saldo al Contar
   // Incluye Últ. Consumo (de balance_records), Días sin Mov., Meses sin Mov.
 
   function calcDaysSince(dateStr: string | null | undefined): number | null {
@@ -632,34 +652,15 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
     return Math.floor((Date.now() - d.getTime()) / 86400000);
   }
 
-  const statusLabels: Record<string, string> = {
-    pending: "Pendiente", counted: "Conteado", verified: "Verificado",
-    without_movement: "Sin Movimiento", skipped: "Saltado",
-  };
-
-  const statusPriority: Record<string, number> = {
-    counted: 5, verified: 4, without_movement: 3, pending: 2, skipped: 1,
-  };
-
-  // ── Obtener el TOTAL de physicalCount de inventory_records para cada producto ──
-  // SUM en vez de latest value porque un producto puede contarse en partes
-  // (ej: 470 kg + 1000 kg = 1470 kg total)
-  const latestRecords = productIdArray.length > 0 ? await db.execute(sql`
-    SELECT
-      ir.product_id,
-      SUM(COALESCE(ir.physical_count::numeric, 0)) AS total_physical
-    FROM inventory_records ir
-    JOIN products p ON p.id = ir.product_id
-    WHERE ir.product_id IN (${sql.join(productIdArray.map(id => sql`${id}`), sql`, `)})
-      AND p.warehouse = ${warehouse}
-      AND ir.physical_count IS NOT NULL
-    GROUP BY ir.product_id
-  `) : { rows: [] };
-
-  const latestPhysicalMap = new Map<string, number>();
-  for (const row of (latestRecords.rows as { product_id: string; total_physical: number }[])) {
-    if (!latestPhysicalMap.has(row.product_id)) {
-      latestPhysicalMap.set(row.product_id, Number(row.total_physical));
+  // ── Conteo vigente: el del ciclo más reciente en que se contó el producto ──
+  // `physicalCount` ya suma todas las partes pesadas en ese ciclo.
+  const latestCountMap = new Map<string, (typeof allCycleProducts)[number]["cp"]>();
+  const latestCpMap = new Map<string, (typeof allCycleProducts)[number]["cp"]>();
+  for (const cycle of cycles) { // del más reciente al más antiguo
+    for (const { cp } of allCycleProducts) {
+      if (cp.cycleId !== cycle.id) continue;
+      if (!latestCpMap.has(cp.productId)) latestCpMap.set(cp.productId, cp);
+      if (cp.physicalCount !== null && !latestCountMap.has(cp.productId)) latestCountMap.set(cp.productId, cp);
     }
   }
 
@@ -687,7 +688,7 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
   const oldestCycle = cycles[cycles.length - 1];
   const oldestCycleProductIds = new Set(
     allCycleProducts
-      .filter(r => r.cycleName === oldestCycle?.name && r.cp.initialQuantity !== null)
+      .filter(r => r.cp.cycleId === oldestCycle?.id && r.cp.initialQuantity !== null)
       .map(r => r.product.id)
   );
 
@@ -699,17 +700,8 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
   }
   // Forzar el del ciclo más antiguo si existe
   for (const r of allCycleProducts) {
-    if (r.cycleName === oldestCycle?.name && r.cp.initialQuantity !== null) {
+    if (r.cp.cycleId === oldestCycle?.id && r.cp.initialQuantity !== null) {
       firstInitialQtyMap.set(r.product.id, r.cp.initialQuantity);
-    }
-  }
-
-  // ── Mejor estado por producto (de todos los ciclos) ──
-  const bestStatusMap = new Map<string, string>();
-  for (const r of allCycleProducts) {
-    const current = bestStatusMap.get(r.product.id);
-    if (!current || (statusPriority[r.cp.status] ?? 0) > (statusPriority[current] ?? 0)) {
-      bestStatusMap.set(r.product.id, r.cp.status);
     }
   }
 
@@ -729,14 +721,11 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
 
   const dataConsolidated = Array.from(productInfoMap.entries()).map(([productId, info]) => {
     const firstInitialQty = firstInitialQtyMap.get(productId) ?? null;
-    const lastPhysicalCount = latestPhysicalMap.get(productId) ?? null;
+    const lastCount = latestCountMap.get(productId);
     const ultimoConsumo = latestBalanceUltimoConsumo.get(`${info.type ?? ""}::${info.code}`) ?? null;
     const daysSince = calcDaysSince(ultimoConsumo);
     const monthsSince = daysSince !== null ? Math.floor(daysSince / 30.44) : null;
-    const diff = (lastPhysicalCount !== null && firstInitialQty !== null)
-      ? lastPhysicalCount - firstInitialQty
-      : null;
-    const bestStatus = bestStatusMap.get(productId) ?? "pending";
+    const status = (lastCount ?? latestCpMap.get(productId))?.status ?? "pending";
     const cycleCount = allCycleProducts.filter(r => r.product.id === productId).length;
 
     return {
@@ -745,9 +734,10 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
       "UM": info.unit,
       "Ciclos": cycleCount,
       "Saldo Inicial": firstInitialQty,                 // number | null
-      "Conteo Físico": lastPhysicalCount,               // number | null (del inventory_records REAL)
-      "Diferencia": diff,                                // number | null
-      "Estado": statusLabels[bestStatus] ?? bestStatus,
+      "Saldo al Contar": lastCount ? balanceAtCount(lastCount) : null, // number | null
+      "Conteo Físico": lastCount?.physicalCount ?? null, // number | null
+      "Diferencia": lastCount?.difference ?? null,       // number | null
+      "Estado": CYCLE_STATUS_LABELS[status] ?? status,
       "Últ. Consumo": toDate(ultimoConsumo),            // Date | null
       "Días sin Mov.": daysSince,                        // number | null
       "Meses sin Mov.": monthsSince,                     // number | null
@@ -765,28 +755,25 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
       "Producto": r.product.name,
       "UM": r.product.unit,
       "Saldo Inicial": r.cp.initialQuantity,          // number | null
+      "Saldo al Contar": balanceAtCount(r.cp),         // number | null
       "Conteo Físico": r.cp.physicalCount,            // number | null
       "Diferencia": diff,                               // number | null
-      "Estado": statusLabels[r.cp.status] ?? r.cp.status,
+      "Estado": CYCLE_STATUS_LABELS[r.cp.status] ?? r.cp.status,
       "Últ. Consumo": toDate(ultimoConsumo),               // Date | null
       "Días sin Mov.": daysSince,                      // number | null
     };
   });
 
   // ── Sheet 3: Detalle de Tomas ──
+  const detailGroups = groupCounts(allRecords.map(r => r.record));
   const dataDetail = allRecords.map(r => {
-    const saldoSistema = Number(r.record.previousBalance ?? 0);
-    const saldoFisico = r.record.physicalCount != null ? Number(r.record.physicalCount) : null;
-    const diferencia = saldoFisico != null ? saldoFisico - saldoSistema : null;
     return {
       "Código": r.product.code,
       "Producto": r.product.name,
       "UM": r.product.unit,
       "Fecha": toDate(r.record.recordDate),            // Date | null
       "Almacén": r.record.warehouse,
-      "Saldo Sistema": saldoSistema,                   // number
-      "Cantidad Física": saldoFisico,                  // number | null
-      "Diferencia": diferencia,                         // number | null
+      ...countColumns(r.record, detailGroups),
       "Peso Bruto": (() => { const boxes = boxesByRecordId.get(r.record.id) || []; const total = boxes.reduce((s: number, b: {weight?: string; tare?: string}) => s + (Number(b.weight) || 0), 0); return total > 0 ? total : null; })(),
       "Tara": (() => { const boxes = boxesByRecordId.get(r.record.id) || []; const total = boxes.reduce((s: number, b: {weight?: string; tare?: string}) => s + (Number(b.tare) || 0), 0); return total > 0 ? total : null; })(),
       "Peso Neto": (() => { const boxes = boxesByRecordId.get(r.record.id) || []; const gross = boxes.reduce((s: number, b: {weight?: string; tare?: string}) => s + (Number(b.weight) || 0), 0); const tare = boxes.reduce((s: number, b: {weight?: string; tare?: string}) => s + (Number(b.tare) || 0), 0); return (gross - tare) > 0 ? Math.round((gross - tare) * 1000) / 1000 : null; })(),
@@ -798,10 +785,8 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
 
   // ── Sheet 4: Sesiones ──
   const dataSessions = cycles.map(c => {
-    const counted = allCycleProducts.filter(r =>
-      r.cycleName === c.name &&
-      (r.cp.status === "counted" || r.cp.status === "verified")
-    );
+    const countOf = (...statuses: string[]) => allCycleProducts
+      .filter(r => r.cp.cycleId === c.id && statuses.includes(r.cp.status)).length;
     return {
       "Ciclo": c.name,
       "Almacén": c.warehouse,
@@ -810,7 +795,9 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
       "Total Productos": c.totalProducts,
       "Conteados": c.countedProducts,
       "Sin Movimiento": c.withoutMovement,
-      "Pendientes": Math.max(0, c.totalProducts - c.countedProducts - c.withoutMovement),
+      "Consumo posterior": countOf("consumption_alert"),
+      "Omitidos": countOf("skipped"),
+      "Pendientes": countOf("pending", "assigned"),
     };
   });
 

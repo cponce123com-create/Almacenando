@@ -21,6 +21,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/bcryptjs": "^3.0.0",
     "@types/node": "catalog:",
     "@types/pg": "^8.18.0",

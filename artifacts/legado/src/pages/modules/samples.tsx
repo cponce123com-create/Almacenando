@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo, useRef, useCallback } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppLayout } from "@/components/layout/AppLayout";
@@ -34,7 +35,7 @@ const api = async (path: string, opts?: RequestInit) => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 const SAMPLE_STATUS: Record<string, { label: string; className: string }> = {
   pending: { label: "Pendiente", className: "bg-amber-100 text-amber-700 border-amber-200" },

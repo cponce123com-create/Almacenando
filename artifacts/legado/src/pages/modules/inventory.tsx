@@ -4,6 +4,7 @@ import { AppLayout } from '@/components/layout/AppLayout';
 import { useAuth } from '@/hooks/use-auth';
 import { getAuthHeaders } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
+import { photoSrc } from '@/lib/photo';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -15,11 +16,26 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { ClipboardList, Plus, Trash2, Loader2, AlertCircle, TrendingUp, TrendingDown, Minus, Camera, Eye, Box, X, MapPin, Upload, Download, FileSpreadsheet, Search, Pencil } from 'lucide-react';
 
 import {
-  WAREHOUSES, NUM_BOXES, EMPTY_PRODUCTS, EMPTY_BALANCES, today, emptyBoxes, sinMovimiento, apiJson, apiForm,
+  WAREHOUSES, NUM_BOXES, EMPTY_PRODUCTS, EMPTY_BALANCES, today, emptyBoxes, newBox, newRequestId, sinMovimiento, apiJson, apiForm,
   TARE_PRESETS, getAutoTare, calcNetWeight,
-  ProductCombobox, BarcodeScanner, PhotoViewer, CoverageStats, BoxesDialog, InventarioPrevioBanner,
-  type Product, type InventoryBox, type InventoryRecord, type InventoryStats, type BalanceRecord, type BoxEntry,
+  ProductCombobox, BarcodeScanner, PhotoViewer, CoverageStats, BoxesDialog, ConteoPrevio,
+  type CountMode, type ProductCount, type Product, type InventoryRecord, type InventoryStats, type BalanceRecord, type BoxEntry,
 } from './inventory-partials';
+
+const MAX_BOXES = 50;
+const DRAFT_KEY = "inventory_draft";
+/** Lo que se recupera si la página se refresca a mitad de un conteo nuevo. */
+interface CountDraft {
+  warehouse: string; requestId: string; form: CountForm; boxes: BoxEntry[]; confirmZero: boolean; countMode: CountMode | null;
+}
+interface CountForm {
+  productId: string; recordDate: string; previousBalance: string;
+  location: string; locationId: string; responsible: string; missingLabel: boolean; notes: string;
+}
+const emptyForm = (): CountForm => ({ productId: "", recordDate: today(), previousBalance: "", location: "", locationId: "", responsible: "", missingLabel: false, notes: "" });
+/** Solo se reintenta si no hubo respuesta; un rechazo del servidor no cambia por insistir. */
+const retryNetworkOnly = (failures: number, error: Error) => failures < 2 && error instanceof TypeError;
+const boxTare = (box: BoxEntry) => box.tare === "otro" ? box.customTare ?? "" : box.tare;
 
 interface InventoryLocation {
   id: string; warehouse: string; zone: string | null; rack: string | null;
@@ -62,7 +78,6 @@ export default function TomaDeInventarioPage() {
   const [deleteTarget, setDeleteTarget] = useState<InventoryRecord | null>(null);
   const [viewBoxesRecord, setViewBoxesRecord] = useState<InventoryRecord | null>(null);
   const [filterProduct, setFilterProduct] = useState("all");
-  const [activeRound, setActiveRound] = useState<{ id: string; roundNumber: number } | null>(null);
   // Start with the complete history visible. Users can opt into the current
   // round/today filter when they need a smaller working set.
   const [showCurrentRoundOnly, setShowCurrentRoundOnly] = useState(false);
@@ -80,13 +95,11 @@ export default function TomaDeInventarioPage() {
   }, [searchTerm]);
 
   // Form state
-  const [form, setForm] = useState({
-    productId: "",
-    recordDate: today(),
-    previousBalance: "",
-    location: "", locationId: "", responsible: "",
-    missingLabel: false, notes: "",
-  });
+  const [form, setForm] = useState<CountForm>(emptyForm);
+  const [requestId, setRequestId] = useState(newRequestId);
+  const [confirmZero, setConfirmZero] = useState(false);
+  // null = todavía no elige; se usa lo que corresponda según el ciclo.
+  const [countMode, setCountMode] = useState<CountMode | null>(null);
   const [boxes, setBoxes] = useState<BoxEntry[]>(emptyBoxes());
   const [boxPhotos, setBoxPhotos] = useState<(File | null)[]>(Array(NUM_BOXES).fill(null));
   const [boxPreviews, setBoxPreviews] = useState<(string | null)[]>(Array(NUM_BOXES).fill(null));
@@ -104,12 +117,35 @@ export default function TomaDeInventarioPage() {
   const [showImportResult, setShowImportResult] = useState(false);
 
   const handleTemplate = async () => {
-    const token = getAuthHeaders()?.Authorization?.replace("Bearer ", "") ?? "";
-    const baseUrl = import.meta.env.BASE_URL?.replace(/\/$/, "") ?? "";
-    const a = document.createElement("a");
-    a.href = `${baseUrl}/api/inventory/template`;
-    a.setAttribute("download", "plantilla_inventario.xlsx");
-    a.click();
+    try {
+      const res = await fetch("/api/inventory/template", { headers: getAuthHeaders() });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? "No se pudo descargar la plantilla");
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "plantilla_inventario.xlsx";
+      document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast({ title: "Error al descargar", description: (err as Error).message, variant: "destructive" });
+    }
+  };
+
+  /** Actualiza el historial, las estadísticas y el tablero del ciclo. */
+  const refreshCounts = () => {
+    for (const key of [
+      "/api/inventory", "/api/inventory/stats", "/api/inventory/product-count", "/api/reports/summary", "/api/locations",
+      "active-cycle", "cycle-progress", "cycle-pending-progress", "inventory-live-progress",
+    ]) void qc.invalidateQueries({ queryKey: [key] });
+  };
+
+  const warnLostPhotos = (saved: { photoWarnings?: number }) => {
+    if (!saved.photoWarnings) return;
+    toast({
+      title: `${saved.photoWarnings === 1 ? "1 foto no se guardó" : `${saved.photoWarnings} fotos no se guardaron`}`,
+      description: "El peso sí quedó registrado. Abre el conteo y vuelve a tomar la foto.",
+      variant: "destructive", duration: 12000,
+    });
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -134,10 +170,8 @@ export default function TomaDeInventarioPage() {
       }
       setImportResult(data);
       setShowImportResult(true);
-      qc.invalidateQueries({ queryKey: ["/api/inventory"] });
-      qc.invalidateQueries({ queryKey: ["/api/inventory/stats"] });
-      qc.invalidateQueries({ queryKey: ["/api/locations"] });
-      toast({ title: "Importación completada", description: `${data.inserted} registros creados, ${data.errors?.length ?? 0} errores` });
+      refreshCounts();
+      toast({ title: "Importación completada", description: `${data.inserted} registros creados, ${data.replaced ?? 0} conteos anteriores reemplazados, ${data.errors?.length ?? 0} errores` });
     } catch (err) {
       toast({ title: "Error al importar", description: String(err), variant: "destructive" });
     } finally {
@@ -145,6 +179,18 @@ export default function TomaDeInventarioPage() {
       if (importFileRef.current) importFileRef.current.value = "";
     }
   };
+
+  /** Elegir producto: aplica la tara de colorantes y empieza un envío nuevo. */
+  const selectProduct = (id: string) => {
+    setField("productId", id);
+    setCountMode(null);
+    setRequestId(newRequestId());
+    const product = products.find(p => p.id === id);
+    const autoTare = product ? getAutoTare(product.code) : null;
+    if (!editRecordId && autoTare !== null) setBoxes(prev => prev.map(b => ({ ...b, tare: String(autoTare) })));
+  };
+
+  const clearDraft = () => { try { sessionStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ } };
 
   const setField = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) =>
     setForm(f => ({ ...f, [k]: v }));
@@ -154,7 +200,8 @@ export default function TomaDeInventarioPage() {
   };
 
   const addBox = () => {
-    setBoxes(prev => [...prev, { weight: "", tare: "", customTare: "", netWeight: "0.000", lot: "" }]);
+    const autoTare = productMap[form.productId] ? getAutoTare(productMap[form.productId]!.code) : null;
+    setBoxes(prev => [...prev, newBox(autoTare === null ? "" : String(autoTare))]);
     setBoxPhotos(prev => [...prev, null]);
     setBoxPreviews(prev => [...prev, null]);
   };
@@ -184,25 +231,42 @@ export default function TomaDeInventarioPage() {
   // Each entered box weight is gross weight. The saved physical balance must
   // use net product weight after subtracting that box's tare.
   const totalPhysical = useMemo(() => Number(boxes.reduce((sum, box) => {
-    const tare = box.tare === "otro" ? box.customTare ?? "" : box.tare;
-    return sum + (Number(calcNetWeight(box.weight, tare)) || 0);
+    return sum + (Number(calcNetWeight(box.weight, boxTare(box))) || 0);
   }, 0).toFixed(3)), [boxes]);
   const hasInvalidTare = boxes.some(box => {
-    const tare = Number(box.tare === "otro" ? box.customTare ?? "0" : box.tare || "0");
-    return Number(box.weight) > 0 && tare > Number(box.weight);
+    return Number(box.weight) > 0 && Number(boxTare(box) || "0") > Number(box.weight);
   });
-  const hasBoxData = boxes.some(b => b.weight || b.lot) || boxPhotos.some(Boolean);
   const hasMeasuredBoxes = boxes.some(box => Number(box.weight) > 0);
+  const isZeroCount = !editRecordId && confirmZero && !hasMeasuredBoxes;
+  const unweighedBoxes = boxes.flatMap((box, i) => !(Number(box.weight) > 0) && (box.lot.trim() || boxPreviews[i]) ? [i + 1] : []);
   const displayedPhysicalCount = hasMeasuredBoxes ? totalPhysical
+    : isZeroCount ? 0
     : editRecordId && manualPhysicalCount.trim() ? Number(manualPhysicalCount) : null;
-  const difference = displayedPhysicalCount !== null && form.previousBalance
-    ? displayedPhysicalCount - (parseFloat(form.previousBalance) || 0)
+
+  // Lo ya contado de este producto en el ciclo (solo al registrar uno nuevo).
+  const { data: productCount } = useQuery<ProductCount>({
+    queryKey: ["/api/inventory/product-count", form.productId, form.recordDate],
+    queryFn: () => apiJson(`/api/inventory/product-count?productId=${form.productId}&date=${form.recordDate}`),
+    enabled: showForm && !editRecordId && Boolean(form.productId),
+    staleTime: 0,
+  });
+  const hasPreviousParts = !editRecordId && (productCount?.parts.length ?? 0) > 0;
+  const effectiveMode: CountMode = countMode ?? (productCount?.needsRecount ? "replace" : "add");
+  const alreadyCounted = hasPreviousParts && effectiveMode === "add" ? productCount!.total : 0;
+  const productTotal = displayedPhysicalCount === null ? null : Number((alreadyCounted + displayedPhysicalCount).toFixed(3));
+  const difference = productTotal !== null && form.previousBalance !== ""
+    ? Number((productTotal - (parseFloat(form.previousBalance) || 0)).toFixed(3))
     : null;
 
   const resetForm = () => {
     setEditRecordId(null);
     setManualPhysicalCount("");
-    setForm({ productId: "", recordDate: today(), previousBalance: "", location: "", locationId: "", responsible: "", missingLabel: false, notes: "" });
+    setForm(emptyForm());
+    setRequestId(newRequestId());
+    setConfirmZero(false);
+    setCountMode(null);
+    setMutationError(null);
+    clearDraft();
     setBoxes(emptyBoxes());
     setBoxPhotos(Array(NUM_BOXES).fill(null));
     setBoxPreviews(Array(NUM_BOXES).fill(null));
@@ -232,7 +296,7 @@ export default function TomaDeInventarioPage() {
     const requestedProductId = params.get("productId");
     if (!requestedProductId || !products.some(product => product.id === requestedProductId)) return;
     setSelectedWarehouse("Q1");
-    setForm(current => ({ ...current, productId: requestedProductId, recordDate: today() }));
+    selectProduct(requestedProductId);
     setShowForm(true);
     params.delete("productId");
     const nextQuery = params.toString();
@@ -255,8 +319,7 @@ export default function TomaDeInventarioPage() {
     queryFn: () => apiJson(`/api/rounds/active?warehouse=${selectedWarehouse}`).catch(() => null),
     refetchOnMount: true,
   });
-  // Sync active round
-  useEffect(() => { setActiveRound(activeRoundData ?? null); }, [activeRoundData]);
+  const activeRound = activeRoundData ?? null;
 
   const { data: latestBalances = EMPTY_BALANCES } = useQuery<BalanceRecord[]>({
     queryKey: ["/api/balances/latest", selectedWarehouse],
@@ -294,28 +357,15 @@ export default function TomaDeInventarioPage() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.productId, products, balanceByCode, editRecordId]);
 
-  // Auto-tare when product changes — detects colorantes (0200-0000 to 0299-9999) → 1.8kg
-  useEffect(() => {
-    if (editRecordId || !form.productId) return;
-    const product = products.find(p => p.id === form.productId);
-    if (!product) return;
-    const autoTare = getAutoTare(product.code);
-    if (autoTare !== null) {
-      setBoxes(prev => prev.map(b => ({ ...b, tare: String(autoTare) })));
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.productId, products, editRecordId]);
-
   const productMap = useMemo(() => Object.fromEntries(products.map(p => [p.id, p])), [products]);
   const filtered = useMemo(() => {
     let list = filterProduct === "all" ? records : records.filter(r => r.productId === filterProduct);
     if (showCurrentRoundOnly) {
       if (activeRound) {
-        list = list.filter(r => (r as any).roundId === activeRound.id);
+        list = list.filter(r => r.roundId === activeRound.id);
       } else {
         // Sin ronda activa: mostrar solo registros de hoy
-        const today = new Date().toISOString().slice(0, 10);
-        list = list.filter(r => r.recordDate === today);
+        list = list.filter(r => r.recordDate === today());
       }
     }
     if (debouncedSearch.trim()) {
@@ -329,56 +379,37 @@ export default function TomaDeInventarioPage() {
     return list;
   }, [records, filterProduct, debouncedSearch, productMap, showCurrentRoundOnly, activeRound]);
 
-  const getDiff = (r: InventoryRecord) => {
-    const sys = parseFloat(r.previousBalance) || 0;
-    const phys = r.physicalCount != null ? parseFloat(r.physicalCount) : null;
-    return phys !== null ? phys - sys : null;
-  };
+  // La diferencia es la del producto completo, no la de una sola parte.
+  const getDiff = (r: InventoryRecord) => r.countGroup?.difference ?? null;
 
-  // ── Form persistence (survives accidental refreshes) ──────────────────────
-  const FORM_KEY = `inventory_form_${selectedWarehouse}`;
-  const BOXES_KEY = `inventory_boxes_${selectedWarehouse}`;
-
-  // Save form to sessionStorage on every change (crash recovery)
+  // ── Borrador: sobrevive a un refresco accidental ──────────────────────────
+  // Solo para registros nuevos. Las fotos no se pueden guardar en el borrador.
   useEffect(() => {
-    if (!showForm) return;
-    try {
-      sessionStorage.setItem(FORM_KEY, JSON.stringify(form));
-      sessionStorage.setItem(BOXES_KEY, JSON.stringify(boxes));
-    } catch { /* quota exceeded — ignore */ }
-  }, [form, boxes, showForm, FORM_KEY, BOXES_KEY]);
+    if (!showForm || editRecordId || !form.productId) return;
+    const draft: CountDraft = { warehouse: selectedWarehouse, requestId, form, boxes, confirmZero, countMode };
+    try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch { /* sin espacio: se sigue sin borrador */ }
+  }, [showForm, editRecordId, selectedWarehouse, requestId, form, boxes, confirmZero, countMode]);
 
-  // Restore form on mount if available
   useEffect(() => {
     try {
-      const savedForm = sessionStorage.getItem(FORM_KEY);
-      const savedBoxes = sessionStorage.getItem(BOXES_KEY);
-      if (savedForm && savedBoxes) {
-        const parsed = JSON.parse(savedForm);
-        if (parsed.productId) {
-          // Only restore if there's meaningful data
-          const parsedBoxes = JSON.parse(savedBoxes);
-          setTimeout(() => {
-            setForm({ ...parsed, locationId: parsed.locationId ?? "" });
-            setBoxes(parsedBoxes.map((b: any) => ({ weight: b.weight ?? "", lot: b.lot ?? "" })));
-            setShowForm(true);
-          }, 500);
-          sessionStorage.removeItem(FORM_KEY);
-          sessionStorage.removeItem(BOXES_KEY);
-        }
-      }
-    } catch { /* ignore parse errors */ }
-  // Run once on mount
+      const saved = sessionStorage.getItem(DRAFT_KEY);
+      if (!saved || new URLSearchParams(window.location.search).has("productId")) return;
+      const draft = JSON.parse(saved) as CountDraft;
+      if (!draft.form?.productId || !Array.isArray(draft.boxes)) return;
+      setSelectedWarehouse(draft.warehouse);
+      setRequestId(draft.requestId);
+      setForm(draft.form);
+      setBoxes(draft.boxes);
+      setBoxPhotos(Array(draft.boxes.length).fill(null));
+      setBoxPreviews(Array(draft.boxes.length).fill(null));
+      setConfirmZero(draft.confirmZero);
+      setCountMode(draft.countMode);
+      setShowForm(true);
+      toast({ title: "Recuperamos tu conteo sin guardar", description: "Revisa los pesos. Si habías tomado fotos, tómalas de nuevo." });
+    } catch { /* borrador ilegible: se ignora */ }
+  // Solo al abrir la página
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Clear saved form
-  const clearSavedForm = () => {
-    try {
-      sessionStorage.removeItem(FORM_KEY);
-      sessionStorage.removeItem(BOXES_KEY);
-    } catch { /* ignore */ }
-  };
 
   // Mutation
   const [mutationError, setMutationError] = useState<string | null>(null);
@@ -390,43 +421,40 @@ export default function TomaDeInventarioPage() {
       fd.append("warehouse", selectedWarehouse);
       fd.append("recordDate", form.recordDate);
       fd.append("previousBalance", form.previousBalance || "0");
-      fd.append("inputs", "0");
-      fd.append("outputs", "0");
-      fd.append("finalBalance", hasBoxData ? String(totalPhysical) : form.previousBalance || "0");
-      fd.append("physicalCount", hasBoxData ? String(totalPhysical) : "");
+      fd.append("clientRequestId", requestId);
+      fd.append("confirmZero", String(isZeroCount));
+      if (hasPreviousParts) fd.append("countMode", effectiveMode);
       fd.append("location", form.location);
       fd.append("locationId", form.locationId);
       fd.append("responsible", form.responsible || "");
       fd.append("missingLabel", String(form.missingLabel)); fd.append("notes", form.notes);
-      fd.append("boxesData", JSON.stringify(boxes.map(box => ({ ...box, tare: box.tare === "otro" ? box.customTare ?? "" : box.tare }))));
+      fd.append("boxesData", JSON.stringify(boxes.map(box => ({ weight: box.weight, tare: boxTare(box), lot: box.lot.trim() }))));
       // Attach photos
       boxPhotos.forEach((photo, i) => {
-        if (photo) fd.append(`photo${i}`, photo);
+        if (photo && i < fileRefs.length) fd.append(`photo${i}`, photo);
       });
       return apiForm("/api/inventory", fd, "POST");
     },
-    onSuccess: () => {
-      clearSavedForm();
-      qc.invalidateQueries({ queryKey: ["/api/inventory"] });
-      qc.invalidateQueries({ queryKey: ["/api/inventory/stats"] });
-      qc.invalidateQueries({ queryKey: ["/api/reports/summary"] });
-      qc.invalidateQueries({ queryKey: ["/api/locations"] });
+    // Reintentar es seguro: el servidor reconoce requestId y no duplica.
+    retry: retryNetworkOnly,
+    onSuccess: (saved: { photoWarnings?: number }) => {
+      refreshCounts();
       toast({ title: "Inventario guardado", description: "El registro de inventario fue guardado correctamente." });
+      warnLostPhotos(saved);
       setShowForm(false);
       resetForm();
     },
     onError: (e: Error) => {
-      setMutationError(e.message);
-      toast({ title: "Error al guardar", description: e.message, variant: "destructive", duration: 8000 });
+      const message = e instanceof TypeError ? "No hay conexión con el servidor. Tu conteo sigue aquí: vuelve a presionar Guardar cuando tengas señal." : e.message;
+      setMutationError(message);
+      toast({ title: "Error al guardar", description: message, variant: "destructive", duration: 8000 });
     },
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiJson(`/api/inventory/${id}`, { method: "DELETE" }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["/api/inventory"] });
-      qc.invalidateQueries({ queryKey: ["/api/inventory/stats"] });
-      qc.invalidateQueries({ queryKey: ["/api/locations"] });
+      refreshCounts();
       toast({ title: "Registro eliminado" });
       setDeleteTarget(null);
     },
@@ -449,10 +477,9 @@ export default function TomaDeInventarioPage() {
       const hasMeasuredBoxes = boxes.some(box => Number(box.weight) > 0);
       const physicalValue = hasMeasuredBoxes ? String(totalPhysical) : manualPhysicalCount;
       fd.append("physicalCount", physicalValue);
-      fd.append("finalBalance", physicalValue || form.previousBalance || "0");
       const boxesData = boxes.map((box, index) => ({
         weight: box.weight,
-        tare: box.tare === "otro" ? box.customTare ?? "" : box.tare,
+        tare: boxTare(box),
         lot: box.lot.trim(),
         removePhoto: !boxPreviews[index],
         sourceBoxNumber: box.sourceBoxNumber,
@@ -461,13 +488,10 @@ export default function TomaDeInventarioPage() {
       boxPhotos.forEach((photo, index) => { if (photo && index < 5) fd.append(`photo${index}`, photo); });
       return apiForm(`/api/inventory/${editRecordId}`, fd, "PUT");
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["/api/inventory"] });
-      qc.invalidateQueries({ queryKey: ["/api/inventory/stats"] });
-      qc.invalidateQueries({ queryKey: ["/api/inventory-cycles"] });
-      qc.invalidateQueries({ queryKey: ["/api/inventory/progress"] });
-      qc.invalidateQueries({ queryKey: ["/api/reports/summary"] });
-      qc.invalidateQueries({ queryKey: ["/api/locations"] });
+    retry: retryNetworkOnly,
+    onSuccess: (saved: { photoWarnings?: number }) => {
+      refreshCounts();
+      warnLostPhotos(saved);
       toast({ title: "Conteo actualizado", description: "Se guardaron los cambios del registro." });
       setShowForm(false);
       resetForm();
@@ -477,11 +501,12 @@ export default function TomaDeInventarioPage() {
 
   const openEditRecord = (record: InventoryRecord) => {
     setEditRecordId(record.id);
-    setManualPhysicalCount(record.physicalCount ?? "");
+    // La API envía números; el formulario trabaja con texto.
+    setManualPhysicalCount(record.physicalCount == null ? "" : String(record.physicalCount));
     setForm({
       productId: record.productId,
       recordDate: record.recordDate,
-      previousBalance: record.previousBalance ?? "",
+      previousBalance: String(record.previousBalance ?? ""),
       location: record.location ?? "",
       locationId: record.locationId ?? "",
       responsible: record.responsible ?? "",
@@ -508,8 +533,9 @@ export default function TomaDeInventarioPage() {
     setShowForm(true);
   };
 
-  const canSubmit = !hasInvalidTare && form.productId && (hasBoxData || form.previousBalance);
-  const canEditSubmit = !hasInvalidTare && Boolean(form.productId) && Boolean(form.previousBalance || manualPhysicalCount || hasBoxData);
+  const canSubmit = !hasInvalidTare && Boolean(form.productId) && (hasMeasuredBoxes || isZeroCount);
+  const canEditSubmit = !hasInvalidTare && Boolean(form.productId) && (hasMeasuredBoxes || manualPhysicalCount.trim() !== "");
+  const canEditRecord = (r: InventoryRecord) => Boolean(canWrite) && !r.supersededAt;
 
   return (
     <AppLayout>
@@ -706,29 +732,33 @@ export default function TomaDeInventarioPage() {
                   {filtered.map(r => {
                     const d = getDiff(r);
                     const product = productMap[r.productId];
+                    const parts = r.countGroup?.parts ?? 0;
+                    const editable = canEditRecord(r);
                     const boxCount = (r.boxes ?? []).filter(b => b.weight || b.lot || b.photoUrl).length;
                     return (
                       <TableRow
                         key={r.id}
-                        onClick={() => canWrite && openEditRecord(r)}
-                        onKeyDown={event => { if (canWrite && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openEditRecord(r); } }}
-                        tabIndex={canWrite ? 0 : undefined}
-                        aria-label={canWrite ? `Editar conteo de ${product?.name ?? r.productId} del ${r.recordDate}` : undefined}
-                        className={`${canWrite ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600" : ""} hover:bg-slate-50/70`}
+                        onClick={() => editable && openEditRecord(r)}
+                        onKeyDown={event => { if (editable && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openEditRecord(r); } }}
+                        tabIndex={editable ? 0 : undefined}
+                        aria-label={editable ? `Editar conteo de ${product?.name ?? r.productId} del ${r.recordDate}` : undefined}
+                        className={`${r.supersededAt ? "opacity-60" : ""} ${editable ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600" : ""} hover:bg-slate-50/70`}
                       >
                         <TableCell className="text-sm text-slate-700 font-medium whitespace-nowrap">{r.recordDate}</TableCell>
                         <TableCell className="overflow-hidden">
                           <div className="min-w-0">
                             <p className="truncate text-sm font-medium text-slate-900" title={product?.name ?? r.productId}>{product?.name ?? r.productId}</p>
                             <p className="text-xs text-slate-400">{product?.code} · {product?.unit}</p>
+                            {r.supersededAt && <span className="text-[11px] font-medium text-slate-500">Reemplazado por un reconteo</span>}
+                            {parts > 1 && <span className="text-[11px] font-medium text-violet-700">1 de {parts} partes · total {r.countGroup!.total.toFixed(2)}</span>}
                           </div>
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-right font-mono text-sm text-slate-500">
-                          {parseFloat(r.previousBalance).toFixed(2)}
+                          {Number(r.previousBalance).toFixed(2)}
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-right font-mono text-sm font-bold text-slate-900">
                           {r.physicalCount != null
-                            ? parseFloat(r.physicalCount).toFixed(2)
+                            ? Number(r.physicalCount).toFixed(2)
                             : <span className="text-slate-300">—</span>}
                         </TableCell>
                         <TableCell className="text-center">
@@ -834,7 +864,7 @@ export default function TomaDeInventarioPage() {
               {showScanner && (
                 <BarcodeScanner
                   products={products}
-                  onProductFound={(id) => { setField("productId", id); setShowScanner(false); }}
+                  onProductFound={(id) => { selectProduct(id); setShowScanner(false); }}
                   onClose={() => setShowScanner(false)}
                 />
               )}
@@ -843,7 +873,7 @@ export default function TomaDeInventarioPage() {
               <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-4 items-end">
                 <div className="space-y-1.5">
                   <Label>Producto <span className="text-red-500">*</span></Label>
-                  <ProductCombobox products={products} value={form.productId} onChange={v => setField("productId", v)} />
+                  <ProductCombobox products={products} value={form.productId} onChange={selectProduct} />
                 </div>
                 <div className="space-y-1.5">
                   <Label>Fecha</Label>
@@ -861,13 +891,18 @@ export default function TomaDeInventarioPage() {
                   <div className="rounded-lg border border-slate-100 overflow-hidden">
                     <div className="bg-slate-50 px-4 py-3 flex items-center justify-between">
                       <div>
-                        <p className="text-xs font-semibold text-slate-500">Saldo en sistema (último SA)</p>
+                        <p className="text-xs font-semibold text-slate-500">
+                          Saldo en sistema{!editRecordId && productCount?.balanceDate ? ` al ${productCount.balanceDate}` : ""}
+                        </p>
                         <p className="text-xs text-slate-400 mt-0.5">
                           {product?.unit ?? ""}
-                          {form.previousBalance ? "" : " · Sin saldo actualizado registrado"}
+                          {form.previousBalance ? "" : " · Sin saldo registrado: se comparará contra 0"}
                         </p>
+                        {!editRecordId && productCount?.balanceDate && productCount.balanceDate < today() && (
+                          <p className="mt-1 text-xs font-medium text-amber-700">Este saldo no es de hoy. Actualiza NOW antes de contar para que la diferencia sea real.</p>
+                        )}
                       </div>
-                      {editRecordId ? <Input type="number" step="0.01" value={form.previousBalance} onChange={e => setField("previousBalance", e.target.value)} className="w-36 text-right font-mono text-lg font-bold" aria-label="Saldo sistema usado" /> : <span className="text-2xl font-bold text-slate-800 font-mono">
+                      {editRecordId && canDelete ? <Input type="number" step="0.001" value={form.previousBalance} onChange={e => setField("previousBalance", e.target.value)} className="w-36 text-right font-mono text-lg font-bold" aria-label="Saldo sistema usado" /> : <span className="text-2xl font-bold text-slate-800 font-mono">
                         {form.previousBalance ? parseFloat(form.previousBalance).toFixed(2) : <span className="text-slate-300">—</span>}
                       </span>}
                     </div>
@@ -886,17 +921,12 @@ export default function TomaDeInventarioPage() {
 
               {editRecordId && !boxes.some(box => Number(box.weight) > 0) && <div className="space-y-1.5">
                 <Label htmlFor="manual-physical-count">Conteo físico manual</Label>
-                <Input id="manual-physical-count" type="number" min="0" step="0.01" value={manualPhysicalCount} onChange={e => setManualPhysicalCount(e.target.value)} placeholder="Peso o cantidad física" />
+                <Input id="manual-physical-count" type="number" min="0" step="0.001" value={manualPhysicalCount} onChange={e => setManualPhysicalCount(e.target.value)} placeholder="Peso o cantidad física" />
               </div>}
 
-              {/* Ya inventariado previamente */}
-              {form.productId && (
-                <InventarioPrevioBanner
-                  productId={form.productId}
-                  warehouse={selectedWarehouse}
-                  previousBalance={form.previousBalance}
-                  unit={productMap[form.productId]?.unit ?? ""}
-                />
+              {/* Lo ya contado en este ciclo: sumar o recontar */}
+              {hasPreviousParts && productCount && (
+                <ConteoPrevio data={productCount} unit={productMap[form.productId]?.unit ?? ""} mode={effectiveMode} onModeChange={setCountMode} />
               )}
 
               {/* Ubicación configurada en el catálogo del almacén */}
@@ -949,10 +979,10 @@ export default function TomaDeInventarioPage() {
                   </Label>
                   <span className="text-xs text-slate-400">Peso · Lote o Observación · Foto</span>
                 </div>
-                {editRecordId && <div className="mb-2 flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
-                  <span className="text-xs text-slate-600">Puedes corregir, agregar o quitar cajas y lotes de este conteo.</span>
-                  <Button type="button" size="sm" variant="outline" onClick={addBox} disabled={boxes.length >= 50}><Plus className="mr-1 h-3.5 w-3.5" />Agregar caja</Button>
-                </div>}
+                <div className="mb-2 flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
+                  <span className="text-xs text-slate-600">{editRecordId ? "Puedes corregir, agregar o quitar cajas y lotes de este conteo." : `Agrega una fila por caja (hasta ${MAX_BOXES}). Las primeras 5 admiten foto.`}</span>
+                  <Button type="button" size="sm" variant="outline" onClick={addBox} disabled={boxes.length >= MAX_BOXES}><Plus className="mr-1 h-3.5 w-3.5" />Agregar caja</Button>
+                </div>
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
                   {/* Header */}
                   <div className="grid grid-cols-[3rem_1fr_min-content_3.5rem] gap-1 bg-slate-50 border-b border-slate-200 px-2 sm:px-4 py-2">
@@ -963,7 +993,7 @@ export default function TomaDeInventarioPage() {
                   </div>
                   {boxes.map((box, i) => (
                     <div key={i} className="grid grid-cols-[3rem_1fr_min-content_3.5rem] gap-1 items-start px-2 sm:px-4 py-2.5 border-b border-slate-100 last:border-0">
-                      <span className="flex items-center gap-1 text-xs font-bold text-slate-400 pt-2">{i + 1}{editRecordId && boxes.length > 1 && <button type="button" className="text-slate-300 hover:text-red-600" aria-label={`Quitar caja ${i + 1}`} onClick={() => removeBox(i)}><X className="h-3 w-3" /></button>}</span>
+                      <span className="flex items-center gap-1 text-xs font-bold text-slate-400 pt-2">{i + 1}{boxes.length > 1 && <button type="button" className="text-slate-300 hover:text-red-600" aria-label={`Quitar caja ${i + 1}`} onClick={() => removeBox(i)}><X className="h-3 w-3" /></button>}</span>
                       <div className="space-y-1">
                         <Input
                           type="number"
@@ -1021,7 +1051,7 @@ export default function TomaDeInventarioPage() {
                               type="button"
                               onClick={() => setViewPhoto(boxPreviews[i]!)}
                               className="w-9 h-9 rounded-lg overflow-hidden border border-slate-200">
-                              <img src={boxPreviews[i]!} alt="preview" className="w-full h-full object-cover" />
+                              <img src={photoSrc(boxPreviews[i]!, 200)} alt="preview" className="w-full h-full object-cover" />
                             </button>
                             <button
                               type="button"
@@ -1044,8 +1074,20 @@ export default function TomaDeInventarioPage() {
                 </div>
               </div>
 
+              {!editRecordId && !hasMeasuredBoxes && (
+                <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-slate-200 px-4 py-3">
+                  <input type="checkbox" checked={confirmZero} onChange={e => setConfirmZero(e.target.checked)} className="h-5 w-5 rounded border-slate-300" />
+                  <span className="text-sm text-slate-700"><strong>Sin stock</strong>: revisé y no hay producto (se registra 0).</span>
+                </label>
+              )}
+              {unweighedBoxes.length > 0 && (
+                <p className="text-xs font-medium text-amber-700">
+                  {unweighedBoxes.length === 1 ? `La caja ${unweighedBoxes[0]} no tiene peso y no se sumará.` : `Las cajas ${unweighedBoxes.join(", ")} no tienen peso y no se sumarán.`}
+                </p>
+              )}
+
               {/* Total y diferencia */}
-              {(hasBoxData || (editRecordId && manualPhysicalCount.trim())) && (
+              {displayedPhysicalCount !== null && (
                 <div className={`rounded-lg p-3 flex items-center justify-between border ${
                   difference === null ? "bg-slate-50 border-slate-100"
                   : Math.abs(difference) < 0.01 ? "bg-emerald-50 border-emerald-100"
@@ -1054,8 +1096,14 @@ export default function TomaDeInventarioPage() {
                 }`}>
                   <div>
                     <p className="text-xs font-semibold text-slate-600">
-                      Total físico: <span className="font-mono text-slate-900">{(displayedPhysicalCount ?? 0).toFixed(3)} {productMap[form.productId]?.unit ?? ""}</span>
+                      Total físico: <span className="font-mono text-slate-900">{displayedPhysicalCount.toFixed(3)} {productMap[form.productId]?.unit ?? ""}</span>
                     </p>
+                    {alreadyCounted > 0 && (
+                      <p className="text-xs font-semibold text-slate-600">
+                        Total del producto: <span className="font-mono text-slate-900">{productTotal!.toFixed(3)}</span>
+                        <span className="font-normal text-slate-500"> ({alreadyCounted.toFixed(3)} ya contado)</span>
+                      </p>
+                    )}
                     {difference !== null && (
                       <p className="text-xs text-slate-400 mt-0.5">
                         {Math.abs(difference) < 0.01
@@ -1093,6 +1141,12 @@ export default function TomaDeInventarioPage() {
               </div>
 
             </div>
+
+            {mutationError && (
+              <p role="alert" className="mt-4 flex items-start gap-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /> {mutationError}
+              </p>
+            )}
 
             <DialogFooter className="mt-4">
               <Button type="button" variant="outline" onClick={() => { setShowForm(false); resetForm(); }}>
@@ -1166,7 +1220,7 @@ export default function TomaDeInventarioPage() {
                   <div className="bg-red-50 rounded-lg divide-y divide-red-100 max-h-48 overflow-y-auto">
                     {importResult.errors.map((e, i) => (
                       <div key={i} className="px-3 py-2 text-xs">
-                        <span className="font-semibold text-red-800">Fila {e.row}</span>
+                        <span className="font-semibold text-red-800">{e.row > 0 ? `Fila ${e.row}` : "Producto"}</span>
                         <span className="text-red-600 ml-2">({e.code})</span>
                         <p className="text-red-500 mt-0.5">{e.error}</p>
                       </div>

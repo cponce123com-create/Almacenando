@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -36,6 +37,8 @@ interface CycleProduct {
   status: string; countedDate: string | null; physicalCount: number | null;
   countedBy: string | null; difference: number | null; notes: string | null;
   inventoryRecordId: string | null; priority: number;
+  /** Pesajes que suman el conteo físico. */
+  countParts: number;
   code: string; productName: string; unit: string;
   warehouse: string; location?: string | null; category?: string | null;
   currentQuantity: number | null; currentBalanceDate: string | null; currentUltimoConsumo: string | null;
@@ -52,7 +55,7 @@ interface CycleHistoryItem {
   startDate: string; endDate?: string | null;
   totalProducts: number; countedProducts: number; withoutMovement: number;
   closedAt: string | null; createdAt: string;
-  closedByName: string | null; pending: number;
+  closedByName: string | null; pending: number; skipped: number; consumptionAlert: number;
 }
 
 interface CycleSummary {
@@ -68,7 +71,7 @@ interface CycleSummary {
 interface CloseResult {
   id: string; status: string;
   countedProducts: number; withoutMovement: number;
-  pendingProducts: number;
+  pendingProducts: number; skippedProducts: number; consumptionAlerts: number;
   criticalDifferences: Array<{ code: string; productName: string; unit: string; initialQuantity: number | null; physicalCount: number | null; difference: number | null }>;
 }
 
@@ -78,7 +81,7 @@ const apiJson = async (path: string, opts?: RequestInit) => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 function statusBadge(status: string) {
   const map: Record<string, { label: string; bg: string; text: string; icon: React.ReactNode }> = {
@@ -187,6 +190,7 @@ export default function InventoryProgressPage() {
   const { toast } = useToast();
   const qc = useQueryClient();
   const warehouse = "Q1";
+  const canManage = user?.role === "admin" || user?.role === "supervisor";
 
   const [showCreateCycle, setShowCreateCycle] = useState(false);
   const [showCloseCycle, setShowCloseCycle] = useState(false);
@@ -222,7 +226,7 @@ export default function InventoryProgressPage() {
   }>({
     queryKey: ["inventory-live-progress", warehouse],
     queryFn: () => apiJson(`${BASE}/api/inventory/progress${warehouseParam}`),
-    refetchInterval: 10000, // cada 10 segundos
+    refetchInterval: 30000,
   });
 
   // Get available balance dates for the detect-no-movement flow
@@ -310,11 +314,16 @@ export default function InventoryProgressPage() {
 
   // Close cycle mutation
   const closeCycleMutation = useMutation({
-    mutationFn: () => apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/close`, { method: "POST" }),
+    mutationFn: () => apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/close`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ markPendingAsSkipped: closeOptions.markPendingAsSkipped }),
+    }),
     onSuccess: (data: CloseResult) => {
       qc.invalidateQueries({ queryKey: ["active-cycle"] });
       qc.invalidateQueries({ queryKey: ["cycle-progress"] });
       qc.invalidateQueries({ queryKey: ["cycle-history"] });
+      qc.invalidateQueries({ queryKey: ["inventory-live-progress"] });
       setCloseResult(data);
       toast({ title: "Ciclo cerrado", description: `${data.countedProducts} conteados, ${data.withoutMovement} sin movimiento.` });
     },
@@ -347,11 +356,26 @@ export default function InventoryProgressPage() {
       qc.invalidateQueries({ queryKey: ["cycle-pending-progress"] });
       qc.invalidateQueries({ queryKey: ["inventory-live-progress"] });
       toast({
-        title: "Ciclo sincronizado",
+        title: "Ciclo recalculado",
         description: `${data.synced} actualizados, ${data.added} agregados — ${data.countedProducts} conteados`,
       });
     },
-    onError: (e: Error) => toast({ title: "Error al sincronizar", description: e.message, variant: "destructive" }),
+    onError: (e: Error) => toast({ title: "Error al recalcular", description: e.message, variant: "destructive" }),
+  });
+
+  // Un supervisor da por bueno el conteo
+  const verifyMutation = useMutation({
+    mutationFn: (productId: string) => apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/products/${productId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "verified" }),
+    }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["cycle-progress"] });
+      setSelectedProduct(null);
+      toast({ title: "Conteo verificado" });
+    },
+    onError: (e: Error) => toast({ title: "No se pudo verificar", description: e.message, variant: "destructive" }),
   });
 
   // Delete cycle mutation
@@ -571,8 +595,19 @@ export default function InventoryProgressPage() {
                 }}>
                   <FileSpreadsheet className="w-4 h-4 mr-1.5" /> Exportar Excel
                 </Button>
+                {canManage && (
+                  <>
+                    <Button variant="outline" size="sm" onClick={() => syncCycleMutation.mutate()} disabled={syncCycleMutation.isPending}
+                      title="Vuelve a sumar los pesajes registrados en este ciclo">
+                      {syncCycleMutation.isPending ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} Recalcular
+                    </Button>
+                    <Button size="sm" className="bg-amber-600 hover:bg-amber-700" onClick={() => setShowCloseCycle(true)}>
+                      <Archive className="w-4 h-4 mr-1.5" /> Cerrar ciclo
+                    </Button>
+                  </>
+                )}
               </>
-            ) : (
+            ) : canManage && (
               <Button size="sm" onClick={() => setShowCreateCycle(true)}>
                 <Plus className="w-4 h-4 mr-1.5" /> Iniciar Ciclo
               </Button>
@@ -629,7 +664,7 @@ export default function InventoryProgressPage() {
               </div>
             </div>
             <p className="text-xs text-slate-400 mt-2">
-              Basado en registros de inventario reales. Se actualiza cada 10 segundos.
+              {activeCycle ? "Productos pesados en este ciclo." : "Productos con al menos un conteo registrado."} Se actualiza cada 30 segundos.
               {liveProgress.inventoried > 0 && liveProgress.totalProducts > 0 && (
                 <span> Te faltan <strong className="text-amber-600">{liveProgress.pending}</strong> de {liveProgress.totalProducts} productos por inventariar.</span>
               )}
@@ -732,9 +767,9 @@ export default function InventoryProgressPage() {
               El sistema cargará automáticamente los químicos activos tipo Q de Q1,
               tomará su saldo NOW como referencia y ordenará el trabajo por último consumo real.
             </p>
-            <Button onClick={() => setShowCreateCycle(true)} className="mt-2">
+            {canManage && <Button onClick={() => setShowCreateCycle(true)} className="mt-2">
               <Plus className="w-4 h-4 mr-1.5" /> Iniciar Ciclo de Inventario
-            </Button>
+            </Button>}
           </div>
         )}
 
@@ -821,6 +856,8 @@ export default function InventoryProgressPage() {
                               </div>
                               <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-slate-100 pt-2 text-[10px] text-slate-500">
                                 <span>{p.countedDate ? `Conteo ${p.countedDate}` : "Sin fecha de conteo"}</span>
+                                {p.countParts > 1 && <span className="font-semibold text-violet-700">· {p.countParts} partes sumadas</span>}
+                                {p.status === "verified" && <span className="font-semibold text-emerald-700">· Verificado</span>}
                                 <span>·</span>
                                 <span>{inactivityBand(p.currentUltimoConsumo)}</span>
                               </div>
@@ -896,6 +933,8 @@ export default function InventoryProgressPage() {
                     <p className="text-xs text-slate-500">
                       {hc.totalProducts} productos · {hc.countedProducts} conteados · {hc.withoutMovement} s/m
                       {hc.pending > 0 && <span className="text-amber-600"> · {hc.pending} pendientes</span>}
+                      {hc.skipped > 0 && <span> · {hc.skipped} omitidos</span>}
+                      {hc.consumptionAlert > 0 && <span className="text-red-600"> · {hc.consumptionAlert} con consumo posterior</span>}
                       {hc.closedByName && <span> · Cerrado por {hc.closedByName}</span>}
                       {hc.endDate && <span> · {hc.endDate}</span>}
                     </p>
@@ -963,7 +1002,7 @@ export default function InventoryProgressPage() {
                     <p className="mt-1 font-mono text-lg font-bold text-slate-900">
                       {selectedProduct.physicalCount === null ? "Pendiente" : `${selectedProduct.physicalCount.toFixed(3)} ${selectedProduct.unit}`}
                     </p>
-                    <p className="mt-1 text-[11px] text-slate-500">Fecha de conteo: {selectedProduct.countedDate ?? "aún no inventariado"}</p>
+                    <p className="mt-1 text-[11px] text-slate-500">Fecha de conteo: {selectedProduct.countedDate ?? "aún no inventariado"}{selectedProduct.countParts > 1 ? ` · suma de ${selectedProduct.countParts} partes` : ""}</p>
                   </div>
                 </div>
                 <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 p-3 text-sm sm:grid-cols-2">
@@ -983,6 +1022,12 @@ export default function InventoryProgressPage() {
               </div>
               <DialogFooter>
                 <Button variant="outline" onClick={() => setSelectedProduct(null)}>Cerrar</Button>
+                {canManage && selectedProduct.status === "counted" && selectedProduct.physicalCount !== null && (
+                  <Button variant="outline" className="border-emerald-300 text-emerald-700" disabled={verifyMutation.isPending}
+                    onClick={() => verifyMutation.mutate(selectedProduct.productId)}>
+                    <CheckCircle2 className="mr-2 h-4 w-4" /> Marcar verificado
+                  </Button>
+                )}
                 <Button onClick={() => setLocation(`/inventory?productId=${encodeURIComponent(selectedProduct.productId)}&warehouse=Q1`)}>
                   <Target className="mr-2 h-4 w-4" /> {selectedProduct.physicalCount === null || selectedProduct.status === "consumption_alert" ? "Inventariar ahora" : "Volver a inventariar"}
                 </Button>
@@ -1161,6 +1206,12 @@ export default function InventoryProgressPage() {
                     <p className="text-xs text-amber-600">Pendientes</p>
                   </div>
                 </div>
+                {(closeResult.skippedProducts > 0 || closeResult.consumptionAlerts > 0) && (
+                  <p className="text-xs text-slate-600">
+                    {closeResult.skippedProducts > 0 && `${closeResult.skippedProducts} omitidos. `}
+                    {closeResult.consumptionAlerts > 0 && `${closeResult.consumptionAlerts} quedaron con consumo posterior al conteo.`}
+                  </p>
+                )}
                 {closeResult.criticalDifferences && closeResult.criticalDifferences.length > 0 && (
                   <div>
                     <p className="text-xs font-bold text-red-600 mb-2">
@@ -1214,6 +1265,12 @@ export default function InventoryProgressPage() {
                       <p className="font-medium">⚠️ Quedan {stats.pending} productos pendientes.</p>
                     </div>
                   )}
+                  {stats.consumptionAlert > 0 && (
+                    <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700 mb-3">
+                      <p className="font-medium">{stats.consumptionAlert} productos tuvieron consumo después del conteo y siguen sin recontar.</p>
+                    </div>
+                  )}
+                  <p className="text-xs text-slate-500">Al cerrar, los conteos de este ciclo quedan fijos: ya no se editan ni se borran.</p>
                 </div>
                 <div className="space-y-2 border-t border-slate-100 pt-3">
                   <label className="flex items-center gap-3 cursor-pointer">

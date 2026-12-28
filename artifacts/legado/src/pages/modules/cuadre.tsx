@@ -1,3 +1,4 @@
+import { todayPeru } from "@/lib/date";
 import { useState, useMemo, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppLayout } from "@/components/layout/AppLayout";
@@ -35,7 +36,7 @@ function sinMovimiento(dateStr: string | null | undefined): { label: string; col
   const label = rem > 0 ? `${years}a ${rem}m` : `${years}a`;
   return { label, color: "text-red-500" };
 }
-interface InventoryRecord { productId: string; physicalCount?: string | null; recordDate: string; }
+interface InventoryRecord { productId: string; physicalCount?: string | null; recordDate: string; countGroup?: { total: number } | null; }
 interface CuadreItem {
   id: string; cuadreId: string; type?: string | null; code: string; productDescription: string; unit: string;
   systemBalance: number; physicalCount: number; difference: number; notes?: string | null;
@@ -54,7 +55,7 @@ const apiJson = async (path: string, opts?: RequestInit) => {
   return res.json();
 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayPeru();
 
 // ── ProductCombobox ───────────────────────────────────────────────────────────
 function ProductCombobox({ products, value, onChange }: {
@@ -215,12 +216,12 @@ export default function CuadrePage() {
     return result;
   }, [latestBalances]);
 
-  // Latest physical count per product (records come sorted desc by date)
+  // Conteo vigente por producto: suma de sus partes (los registros vienen del más reciente al más antiguo)
   const latestPhysicalByProduct = useMemo(() => {
     const map: Record<string, string> = {};
     for (const r of inventoryRecords) {
-      if (!(r.productId in map) && r.physicalCount != null) {
-        map[r.productId] = r.physicalCount;
+      if (!(r.productId in map) && r.countGroup) {
+        map[r.productId] = String(r.countGroup.total);
       }
     }
     return map;
