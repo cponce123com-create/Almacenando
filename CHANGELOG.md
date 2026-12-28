@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-28 — Tablero de Conteo Cíclico más claro
+
+- Un solo avance con barra por estado; las tarjetas de estado filtran la lista. Reemplazan a las dos barras de progreso y a las columnas.
+- Lista compacta con saldo, físico y diferencia en columnas. La diferencia se muestra contra el saldo del momento del conteo.
+- Las recomendaciones pasan a ser el orden sugerido de "Por contar", con filtro de antigüedad y hoja PDF. Se puede agrupar por ubicación.
+- "Registrar conteo" abre el formulario directo. Recalcular, Cerrar ciclo y Reiniciar Q1 están en el menú de opciones.
+- La vista elegida se conserva al ir a contar y volver.
+- Si el Excel previo al cierre falla, el ciclo ya no se cierra.
+
 ## 2026-12-28 — Registro de inventario más rápido
 
 - Toda caja sale "Sin tara". La de colorantes (1.8 kg) ya no se aplica sola: se ofrece con un botón. Las cajas siguientes repiten la tara de la anterior.

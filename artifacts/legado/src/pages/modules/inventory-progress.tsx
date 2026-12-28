@@ -1,24 +1,23 @@
 import { todayPeru } from "@/lib/date";
-import { useState, useMemo } from "react";
+import { useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { getAuthHeaders, useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
-import { jsPDF } from "jspdf";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
-  Calendar, ClipboardList, Plus, Trash2, Loader2, AlertCircle, Search, Target, CheckCircle2,
-  Clock, Radio, CircleDotDashed, BarChart3, Lightbulb, PackageX, TrendingUp,
-  TrendingDown, Minus, FileSpreadsheet, Archive, XCircle, RefreshCw, Scale, MapPin, AlertTriangle,
+  AlertCircle, Archive, Calendar, CheckCircle2, ClipboardList, FileSpreadsheet, Loader2, MoreVertical, Plus, RefreshCw, Trash2,
 } from "lucide-react";
+import { downloadFile } from "@/lib/download";
+import { CycleBoard, ProductDetailDialog, type CycleProduct } from "./inventory-cycle-board";
+import { exportCountSheetPdf } from "./inventory-cycle-pdf";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -28,20 +27,6 @@ interface Cycle {
   totalProducts: number; countedProducts: number; withoutMovement: number;
   createdBy: string; createdAt: string;
   stats?: { pending: number; counted: number; verified: number; withoutMovement: number; skipped: number; total: number };
-}
-
-interface CycleProduct {
-  id: string; cycleId: string; productId: string;
-  initialQuantity: number | null; finalQuantity: number | null;
-  initialUltimoConsumo: string | null; finalUltimoConsumo: string | null;
-  status: string; countedDate: string | null; physicalCount: number | null;
-  countedBy: string | null; difference: number | null; notes: string | null;
-  inventoryRecordId: string | null; priority: number;
-  /** Pesajes que suman el conteo físico. */
-  countParts: number;
-  code: string; productName: string; unit: string;
-  warehouse: string; location?: string | null; category?: string | null;
-  currentQuantity: number | null; currentBalanceDate: string | null; currentUltimoConsumo: string | null;
 }
 
 interface ProgressResponse {
@@ -83,107 +68,6 @@ const apiJson = async (path: string, opts?: RequestInit) => {
 
 const today = () => todayPeru();
 
-function statusBadge(status: string) {
-  const map: Record<string, { label: string; bg: string; text: string; icon: React.ReactNode }> = {
-    pending: { label: "Pendiente", bg: "bg-amber-50", text: "text-amber-700", icon: <Clock className="w-3 h-3" /> },
-    counted: { label: "Conteado", bg: "bg-blue-50", text: "text-blue-700", icon: <CheckCircle2 className="w-3 h-3" /> },
-    verified: { label: "Verificado", bg: "bg-emerald-50", text: "text-emerald-700", icon: <CheckCircle2 className="w-3 h-3" /> },
-    consumption_alert: { label: "Consumido después", bg: "bg-red-100", text: "text-red-700", icon: <AlertTriangle className="w-3 h-3" /> },
-    without_movement: { label: "Sin consumo observado", bg: "bg-slate-100", text: "text-slate-600", icon: <Minus className="w-3 h-3" /> },
-    skipped: { label: "Saltado", bg: "bg-red-50", text: "text-red-600", icon: <XCircle className="w-3 h-3" /> },
-  };
-  const s = map[status] ?? map.pending;
-  return (
-    <span className={`inline-flex items-center gap-1 text-xs font-semibold ${s.bg} ${s.text} rounded-full px-2.5 py-0.5`}>
-      {s.icon} {s.label}
-    </span>
-  );
-}
-
-type InactivityFilter = "all" | "3-6" | "6-9" | "9-12" | "12+" | "unknown";
-type InactivityBucket = Exclude<InactivityFilter, "all"> | "under3";
-
-const inactivityFilterOptions: Array<{ value: InactivityFilter; label: string }> = [
-  { value: "all", label: "Todos" },
-  { value: "3-6", label: "3–6 meses" },
-  { value: "6-9", label: "6–9 meses" },
-  { value: "9-12", label: "9–12 meses" },
-  { value: "12+", label: "12+ meses" },
-  { value: "unknown", label: "Sin fecha" },
-];
-
-function daysSinceConsumption(lastConsumption: string | null | undefined): number | null {
-  // NOW usa 2013-01-01 como fecha provisional cuando no hay consumo confiable.
-  if (!lastConsumption || lastConsumption <= "2013-01-01") return null;
-  const timestamp = Date.parse(`${lastConsumption}T00:00:00Z`);
-  if (!Number.isFinite(timestamp)) return null;
-  return Math.max(0, Math.floor((Date.now() - timestamp) / 86_400_000));
-}
-
-function inactivityBucket(lastConsumption: string | null | undefined): InactivityBucket {
-  const days = daysSinceConsumption(lastConsumption);
-  if (days === null) return "unknown";
-  if (days >= 365) return "12+";
-  if (days >= 270) return "9-12";
-  if (days >= 180) return "6-9";
-  if (days >= 90) return "3-6";
-  return "under3";
-}
-
-function inactivityBand(lastConsumption: string | null | undefined) {
-  const days = daysSinceConsumption(lastConsumption);
-  if (days === null) return "Sin fecha confiable";
-  if (days >= 365) return `12+ meses · ${days} días`;
-  if (days >= 270) return `9–12 meses · ${days} días`;
-  if (days >= 180) return `6–9 meses · ${days} días`;
-  if (days >= 90) return `3–6 meses · ${days} días`;
-  return `Menos de 3 meses · ${days} días`;
-}
-
-function RecommendationCard({ rec, onUse }: { rec: CycleProduct; onUse: (rec: CycleProduct) => void }) {
-  const daysSinceConsumo = daysSinceConsumption(rec.currentUltimoConsumo);
-
-  return (
-    <div className="bg-white rounded-xl border border-slate-200 p-4 hover:border-blue-300 hover:shadow-sm transition-all">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 mb-1">
-            <span className="font-mono text-xs font-semibold text-slate-400">{rec.code}</span>
-            {rec.priority >= 100 && (
-              <span className="text-[10px] font-bold text-red-600 bg-red-50 rounded px-1.5 py-0.5">URGENTE</span>
-            )}
-            {rec.priority >= 50 && rec.priority < 100 && (
-              <span className="text-[10px] font-bold text-amber-600 bg-amber-50 rounded px-1.5 py-0.5">ALTA</span>
-            )}
-          </div>
-          <p className="text-sm font-semibold text-slate-900 truncate">{rec.productName}</p>
-          <div className="flex items-center gap-3 mt-1.5 text-xs text-slate-500">
-            <span>{rec.unit}</span>
-            {rec.location && <span>{rec.location}</span>}
-            {rec.currentQuantity !== null && (
-              <span className="font-mono">
-                Saldo NOW: {rec.currentQuantity.toFixed(2)}
-              </span>
-            )}
-          </div>
-        </div>
-        <Button size="sm" onClick={() => onUse(rec)} className="shrink-0 bg-blue-600 hover:bg-blue-700 text-xs">
-          <Target className="w-3.5 h-3.5 mr-1" /> Contar
-        </Button>
-      </div>
-      <div className="mt-2 pt-2 border-t border-slate-100 flex items-center gap-2 text-xs text-slate-400">
-        <Clock className="w-3 h-3" />
-        Últ. consumo: {rec.currentUltimoConsumo && rec.currentUltimoConsumo > "2013-01-01" ? rec.currentUltimoConsumo : "Sin fecha confiable"}
-        {daysSinceConsumo !== null && (
-          <span className={daysSinceConsumo >= 365 ? "text-red-500 font-medium" : ""}>
-            ({Math.floor(daysSinceConsumo / 30.44)} meses)
-          </span>
-        )}
-      </div>
-    </div>
-  );
-}
-
 export default function InventoryProgressPage() {
   const [, setLocation] = useLocation();
   const { user } = useAuth();
@@ -194,14 +78,8 @@ export default function InventoryProgressPage() {
 
   const [showCreateCycle, setShowCreateCycle] = useState(false);
   const [showCloseCycle, setShowCloseCycle] = useState(false);
-  const [showDetectNoMovement, setShowDetectNoMovement] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<Cycle | null>(null);
   const [cycleName, setCycleName] = useState("");
   const [cycleDescription, setCycleDescription] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [search, setSearch] = useState("");
-  const [selectedBatchId, setSelectedBatchId] = useState<string>("");
-  const [detectResult, setDetectResult] = useState<{ marked: number; total: number } | null>(null);
   const [selectedCycleIds, setSelectedCycleIds] = useState<Set<string>>(new Set());
   const [showSummaryDialog, setShowSummaryDialog] = useState(false);
   const [summaryCycleId, setSummaryCycleId] = useState<string | null>(null);
@@ -210,8 +88,6 @@ export default function InventoryProgressPage() {
   const [selectedProduct, setSelectedProduct] = useState<CycleProduct | null>(null);
   const [showResetDialog, setShowResetDialog] = useState(false);
   const [resetConfirmation, setResetConfirmation] = useState("");
-  const [recommendationFilter, setRecommendationFilter] = useState<InactivityFilter>("all");
-
   const warehouseParam = `?warehouse=${warehouse}&type=Q`;
 
   // Get active cycle
@@ -220,41 +96,12 @@ export default function InventoryProgressPage() {
     queryFn: () => apiJson(`${BASE}/api/inventory-cycles/active${warehouseParam}`),
   });
 
-  // ── Live progress (real-time, based on actual inventory records) ──────────
-  const { data: liveProgress } = useQuery<{
-    totalProducts: number; inventoried: number; pending: number; percentage: number;
-  }>({
-    queryKey: ["inventory-live-progress", warehouse],
-    queryFn: () => apiJson(`${BASE}/api/inventory/progress${warehouseParam}`),
-    refetchInterval: 30000,
-  });
-
-  // Get available balance dates for the detect-no-movement flow
-  const { data: balanceDates = [] } = useQuery<{ balanceDate: string; batchId: string }[]>({
-    queryKey: ["balance-dates", warehouse],
-    queryFn: () => apiJson(`${BASE}/api/balances/dates${warehouseParam}`),
-    enabled: !!activeCycle,
-  });
-
-  // Get cycle progress
+  // Todos los productos del ciclo: la búsqueda y los filtros se aplican en pantalla.
   const progressQuery = useQuery<ProgressResponse>({
-    queryKey: ["cycle-progress", activeCycle?.id, statusFilter, search],
-    queryFn: () => {
-      const params = new URLSearchParams();
-      if (statusFilter !== "all") params.set("status", statusFilter);
-      if (search) params.set("search", search);
-      const qs = params.toString();
-      return apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/progress${qs ? `?${qs}` : ""}`);
-    },
+    queryKey: ["cycle-progress", activeCycle?.id],
+    queryFn: () => apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/progress`),
     enabled: !!activeCycle,
-  });
-
-  // Keep recommendations independent from the Kanban board's search/status filters.
-  const { data: pendingProgress } = useQuery<ProgressResponse>({
-    queryKey: ["cycle-pending-progress", activeCycle?.id],
-    queryFn: () => apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/progress?status=pending`),
-    enabled: !!activeCycle,
-    refetchInterval: 30000,
+    refetchInterval: 30_000,
   });
 
   // Get history of closed cycles
@@ -300,9 +147,7 @@ export default function InventoryProgressPage() {
     onSuccess: (data) => {
       qc.invalidateQueries({ queryKey: ["active-cycle"] });
       qc.invalidateQueries({ queryKey: ["cycle-progress"] });
-      qc.invalidateQueries({ queryKey: ["cycle-pending-progress"] });
       qc.invalidateQueries({ queryKey: ["cycle-history"] });
-      qc.invalidateQueries({ queryKey: ["inventory-live-progress"] });
       setShowResetDialog(false);
       setResetConfirmation("");
       toast({ title: "Q1 reiniciado", description: data.archiveId
@@ -323,26 +168,8 @@ export default function InventoryProgressPage() {
       qc.invalidateQueries({ queryKey: ["active-cycle"] });
       qc.invalidateQueries({ queryKey: ["cycle-progress"] });
       qc.invalidateQueries({ queryKey: ["cycle-history"] });
-      qc.invalidateQueries({ queryKey: ["inventory-live-progress"] });
       setCloseResult(data);
       toast({ title: "Ciclo cerrado", description: `${data.countedProducts} conteados, ${data.withoutMovement} sin movimiento.` });
-    },
-    onError: (e: Error) => toast({ title: "Error", description: e.message, variant: "destructive" }),
-  });
-
-  // Detect no movement mutation
-  const detectNoMovementMutation = useMutation({
-    mutationFn: () => apiJson(`${BASE}/api/inventory-cycles/${activeCycle!.id}/detect-no-movement`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ batchId: selectedBatchId || undefined }),
-    }),
-    onSuccess: (data) => {
-      qc.invalidateQueries({ queryKey: ["active-cycle"] });
-      qc.invalidateQueries({ queryKey: ["cycle-progress"] });
-      qc.invalidateQueries({ queryKey: ["cycle-pending-progress"] });
-      setDetectResult(data);
-      toast({ title: "Detección completada", description: data.message });
     },
     onError: (e: Error) => toast({ title: "Error", description: e.message, variant: "destructive" }),
   });
@@ -353,8 +180,6 @@ export default function InventoryProgressPage() {
     onSuccess: (data) => {
       qc.invalidateQueries({ queryKey: ["active-cycle"] });
       qc.invalidateQueries({ queryKey: ["cycle-progress"] });
-      qc.invalidateQueries({ queryKey: ["cycle-pending-progress"] });
-      qc.invalidateQueries({ queryKey: ["inventory-live-progress"] });
       toast({
         title: "Ciclo recalculado",
         description: `${data.synced} actualizados, ${data.added} agregados — ${data.countedProducts} conteados`,
@@ -378,369 +203,62 @@ export default function InventoryProgressPage() {
     onError: (e: Error) => toast({ title: "No se pudo verificar", description: e.message, variant: "destructive" }),
   });
 
-  // Delete cycle mutation
-  const deleteCycleMutation = useMutation({
-    mutationFn: (id: string) => apiJson(`${BASE}/api/inventory-cycles/${id}`, { method: "DELETE" }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["active-cycle"] });
-      setDeleteTarget(null);
-      toast({ title: "Ciclo eliminado" });
-    },
-    onError: (e: Error) => toast({ title: "Error", description: e.message, variant: "destructive" }),
-  });
-
   const progress = progressQuery.data;
-  const pendingRecommendationProducts = pendingProgress?.products ?? [];
-  const recommendationCounts = useMemo(() => {
-    const counts: Record<InactivityFilter, number> = {
-      all: pendingRecommendationProducts.length,
-      "3-6": 0,
-      "6-9": 0,
-      "9-12": 0,
-      "12+": 0,
-      unknown: 0,
-    };
-    for (const product of pendingRecommendationProducts) {
-      const bucket = inactivityBucket(product.currentUltimoConsumo);
-      if (bucket !== "under3") counts[bucket] += 1;
-    }
-    return counts;
-  }, [pendingProgress?.products]);
-  const filteredRecommendationCandidates = useMemo(() => pendingRecommendationProducts
-    .filter(product => recommendationFilter === "all" || inactivityBucket(product.currentUltimoConsumo) === recommendationFilter)
-    .sort((a, b) => b.priority - a.priority || a.code.localeCompare(b.code)),
-  [pendingProgress?.products, recommendationFilter]);
-  const filteredRecommendations = filteredRecommendationCandidates.slice(0, 5);
-
-  const exportRecommendationsPdf = () => {
-    const products = filteredRecommendationCandidates.slice(0, 10);
-    if (products.length === 0) return;
-
-    const now = new Date();
-    const dateParts = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Lima",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(now).reduce<Record<string, string>>((parts, part) => {
-      parts[part.type] = part.value;
-      return parts;
-    }, {});
-    const fileDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
-    const displayDate = new Intl.DateTimeFormat("es-PE", {
-      timeZone: "America/Lima",
-      day: "2-digit",
-      month: "2-digit",
-      year: "numeric",
-    }).format(now);
-    const rangeLabel = inactivityFilterOptions.find(option => option.value === recommendationFilter)?.label ?? "Todos";
-    const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const margin = 10;
-    const columns = [
-      { title: "Código", width: 20 },
-      { title: "Descripción", width: 49 },
-      { title: "Último\nconsumo", width: 25 },
-      { title: "Saldo\nsistema", width: 28 },
-      { title: "Lote\n(20 dígitos)", width: 43 },
-      { title: "¿Tiene\netiqueta?", width: 24 },
-      { title: "Peso\nfísico", width: 30 },
-      { title: "Tara", width: 20 },
-      { title: "Ubicación", width: 38 },
-    ];
-    const headerY = 41;
-    const headerHeight = 14;
-    const rowHeight = 13.5;
-
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(17);
-    doc.setTextColor(15, 23, 42);
-    doc.text("INVENTARIO DE QUÍMICOS", margin, 18);
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(10);
-    doc.text(`Almacén Q1  ·  Fecha: ${displayDate}`, margin, 26);
-    doc.setFontSize(8.5);
-    doc.setTextColor(71, 85, 105);
-    doc.text(`Selección: ${rangeLabel}  ·  ${products.length} productos priorizados`, margin, 33);
-    doc.text("Marque si tiene etiqueta; anote el lote, el peso físico y la tara. Use la ubicación para encontrar cada producto.", margin, 39);
-
-    let x = margin;
-    for (const column of columns) {
-      doc.setFillColor(15, 118, 110);
-      doc.setDrawColor(148, 163, 184);
-      doc.rect(x, headerY, column.width, headerHeight, "FD");
-      doc.setTextColor(255, 255, 255);
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(9);
-      const isMultiline = column.title.includes("\n");
-      const textY = isMultiline ? headerY + 4.5 : headerY + 8.5;
-      doc.text(column.title, x + column.width / 2, textY, {
-        align: "center",
-        maxWidth: column.width - 4,
-      });
-      x += column.width;
-    }
-
-    products.forEach((product, index) => {
-      const y = headerY + headerHeight + index * rowHeight;
-      const cells = [
-        product.code,
-        product.productName,
-        product.currentUltimoConsumo && product.currentUltimoConsumo > "2013-01-01"
-          ? product.currentUltimoConsumo
-          : "Sin fecha",
-        product.currentQuantity === null
-          ? "Sin saldo"
-          : `${product.currentQuantity.toLocaleString("es-PE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${product.unit}`,
-        "",
-        "",
-        "",
-        "",
-        product.location?.trim() || "Sin ubicación",
-      ];
-      let cellX = margin;
-      doc.setDrawColor(55, 65, 81);
-      doc.setLineWidth(0.45);
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(9);
-      doc.setTextColor(15, 23, 42);
-      columns.forEach((column, columnIndex) => {
-        doc.setFillColor(index % 2 === 0 ? 255 : 248, index % 2 === 0 ? 255 : 250, index % 2 === 0 ? 255 : 252);
-        doc.rect(cellX, y, column.width, rowHeight, "FD");
-        if (columnIndex < 4) {
-          const value = cells[columnIndex] ?? "";
-          const lines = doc.splitTextToSize(value, column.width - 4).slice(0, 2);
-          doc.text(lines, cellX + 2, y + 4.5);
-        } else if (columnIndex === 5) {
-          const checkboxSize = 4;
-          doc.setDrawColor(71, 85, 105);
-          doc.rect(
-            cellX + (column.width - checkboxSize) / 2,
-            y + (rowHeight - checkboxSize) / 2,
-            checkboxSize,
-            checkboxSize,
-            "S",
-          );
-        } else if (columnIndex === 8) {
-          const value = cells[columnIndex] ?? "Sin ubicación";
-          const lines = doc.splitTextToSize(value, column.width - 4).slice(0, 2);
-          doc.text(lines, cellX + 2, y + 4.5);
-        }
-        cellX += column.width;
-      });
-    });
-
-    const footerY = headerY + headerHeight + products.length * rowHeight + 7;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.setTextColor(15, 23, 42);
-    doc.text("Pesador:", margin, footerY);
-    doc.text("Firma:", pageWidth / 2 + 10, footerY);
-    doc.setDrawColor(15, 23, 42);
-    doc.setLineWidth(0.65);
-    doc.line(margin + 22, footerY + 2, pageWidth / 2 - margin, footerY + 2);
-    doc.line(pageWidth / 2 + 27, footerY + 2, pageWidth - margin, footerY + 2);
-    doc.save(`Inventario_Quimicos_Q1_${fileDate}.pdf`);
-  };
   const stats = progress?.stats ?? { pending: 0, counted: 0, verified: 0, consumptionAlert: 0, withoutMovement: 0, skipped: 0, total: 0 };
-  const totalDone = stats.counted + stats.verified + stats.withoutMovement + stats.skipped;
-  const pctComplete = stats.total > 0 ? Math.round((totalDone / stats.total) * 100) : 0;
+  const everythingCounted = stats.total > 0 && stats.pending + stats.withoutMovement + stats.consumptionAlert === 0;
+  const goCount = (product: CycleProduct) => setLocation(`/inventory?productId=${encodeURIComponent(product.productId)}&warehouse=Q1`);
+
+  const exportCycle = (id: string, name: string) =>
+    downloadFile(`${BASE}/api/reports/export/inventory-cycle-progress?cycleId=${id}`, `inventario_${name.replace(/[^a-zA-Z0-9]/g, "_")}.xlsx`);
+  const showExportError = (e: unknown) => toast({ title: "Error al exportar", description: (e as Error).message, variant: "destructive" });
 
   return (
     <AppLayout>
-      <div className="space-y-6">
-
-        {/* Header */}
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 rounded-xl bg-blue-100 flex items-center justify-center">
-              <ClipboardList className="w-6 h-6 text-blue-600" />
-            </div>
-            <div>
-              <h1 className="text-2xl font-bold text-slate-900">Conteo Cíclico · Q1</h1>
-              <p className="text-sm text-slate-500">
-                {activeCycle
-                  ? `Ciclo activo: ${activeCycle.name} · ${pctComplete}% completado`
-                  : "No hay un ciclo de inventario activo"}
-                <span className="ml-1 font-semibold text-blue-600">· {warehouse}</span>
-              </p>
-            </div>
+      <div className="space-y-5">
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-bold text-slate-900">Conteo Cíclico Q1</h1>
+            {activeCycle && <p className="text-sm text-slate-500">{activeCycle.name}, desde el {activeCycle.startDate}</p>}
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {activeCycle ? (
+          <div className="flex items-center gap-2 max-sm:w-full">
+            {activeCycle && (
               <>
-                <Button variant="outline" size="sm" onClick={async () => {
-                  const baseUrl = import.meta.env.BASE_URL.replace(/\/$/, "");
-                  const url = `${baseUrl}/api/reports/export/inventory-cycle-progress?cycleId=${activeCycle.id}`;
-                  try {
-                    const res = await fetch(url, {
-                      headers: { ...getAuthHeaders() },
-                    });
-                    if (!res.ok) {
-                      const err = await res.json().catch(() => ({}));
-                      throw new Error(err.error ?? "Error al exportar");
-                    }
-                    const blob = await res.blob();
-                    const blobUrl = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = blobUrl;
-                    a.setAttribute("download", `inventario_${activeCycle.name.replace(/[^a-zA-Z0-9]/g, "_")}.xlsx`);
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
-                    URL.revokeObjectURL(blobUrl);
-                  } catch (e) {
-                    toast({ title: "Error al exportar", description: String(e), variant: "destructive" });
-                  }
-                }}>
-                  <FileSpreadsheet className="w-4 h-4 mr-1.5" /> Exportar Excel
+                <Button className="h-10 bg-emerald-600 hover:bg-emerald-700 max-sm:flex-1" onClick={() => setLocation("/inventory?nuevo=1")}>
+                  <Plus className="mr-1.5 h-4 w-4" /> Registrar conteo
                 </Button>
-                {canManage && (
-                  <>
-                    <Button variant="outline" size="sm" onClick={() => syncCycleMutation.mutate()} disabled={syncCycleMutation.isPending}
-                      title="Vuelve a sumar los pesajes registrados en este ciclo">
-                      {syncCycleMutation.isPending ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} Recalcular
-                    </Button>
-                    <Button size="sm" className="bg-amber-600 hover:bg-amber-700" onClick={() => setShowCloseCycle(true)}>
-                      <Archive className="w-4 h-4 mr-1.5" /> Cerrar ciclo
-                    </Button>
-                  </>
-                )}
+                <Button variant="outline" className="h-10" onClick={() => exportCycle(activeCycle.id, activeCycle.name).catch(showExportError)}>
+                  <FileSpreadsheet className="mr-1.5 h-4 w-4" /> Excel
+                </Button>
               </>
-            ) : canManage && (
-              <Button size="sm" onClick={() => setShowCreateCycle(true)}>
-                <Plus className="w-4 h-4 mr-1.5" /> Iniciar Ciclo
-              </Button>
             )}
-            {user?.role === "admin" && (
-              <Button variant="outline" size="sm" className="border-red-300 text-red-700 hover:bg-red-50"
-                onClick={() => setShowResetDialog(true)}>
-                <Trash2 className="w-4 h-4 mr-1.5" /> Reiniciar Q1
-              </Button>
+            {canManage && (activeCycle || user?.role === "admin") && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" className="h-10 w-10 p-0" aria-label="Más acciones del ciclo">
+                    {syncCycleMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <MoreVertical className="h-4 w-4" />}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  {activeCycle && (
+                    <>
+                      <DropdownMenuItem className="min-h-10" onSelect={() => syncCycleMutation.mutate()}><RefreshCw className="mr-2 h-4 w-4" /> Recalcular</DropdownMenuItem>
+                      <DropdownMenuItem className="min-h-10" onSelect={() => setShowCloseCycle(true)}><Archive className="mr-2 h-4 w-4" /> Cerrar ciclo</DropdownMenuItem>
+                    </>
+                  )}
+                  {activeCycle && user?.role === "admin" && <DropdownMenuSeparator />}
+                  {user?.role === "admin" && (
+                    <DropdownMenuItem className="min-h-10 text-red-700 focus:text-red-700" onSelect={() => setShowResetDialog(true)}><Trash2 className="mr-2 h-4 w-4" /> Reiniciar Q1</DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             )}
           </div>
-        </div>
+        </header>
 
-        {/* ── Live Progress banner (siempre visible) ── */}
-        {liveProgress && (
-          <div className="bg-white rounded-xl border border-emerald-200 p-5">
-            <div className="flex items-center gap-2 mb-3">
-              <BarChart3 className="w-5 h-5 text-emerald-600" />
-              <h2 className="text-sm font-bold text-emerald-800 uppercase tracking-wider">Progreso en Tiempo Real</h2>
-              {liveProgress.percentage >= 100 ? (
-                <span className="ml-auto text-xs font-bold text-emerald-600 bg-emerald-100 rounded-full px-3 py-1">
-                  ¡Completado!
-                </span>
-              ) : (
-                <span className="ml-auto text-xs font-bold text-emerald-600 bg-emerald-100 rounded-full px-3 py-1">
-                  {liveProgress.percentage}%
-                </span>
-              )}
-            </div>
-            <div className="w-full bg-slate-100 rounded-full h-3 overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all duration-500 ${
-                  liveProgress.percentage >= 100
-                    ? "bg-gradient-to-r from-emerald-400 to-emerald-600"
-                    : "bg-gradient-to-r from-emerald-400 to-blue-500"
-                }`}
-                style={{ width: `${Math.min(100, liveProgress.percentage)}%` }}
-              />
-            </div>
-            <div className="grid grid-cols-3 gap-3 mt-4">
-              <div className="bg-emerald-50 rounded-lg px-3 py-2.5">
-                <p className="text-xs text-slate-500 mb-0.5">Total Productos</p>
-                <p className="text-xl font-bold text-slate-900">{liveProgress.totalProducts}</p>
-              </div>
-              <div className="bg-blue-50 rounded-lg px-3 py-2.5">
-                <p className="text-xs text-slate-500 mb-0.5">Ya Inventariados</p>
-                <p className="text-xl font-bold text-blue-600">{liveProgress.inventoried}</p>
-              </div>
-              <div className="bg-amber-50 rounded-lg px-3 py-2.5">
-                <p className="text-xs text-slate-500 mb-0.5">Pendientes</p>
-                <p className={`text-xl font-bold ${liveProgress.pending > 0 ? "text-amber-600" : "text-slate-400"}`}>
-                  {liveProgress.pending}
-                </p>
-              </div>
-            </div>
-            <p className="text-xs text-slate-400 mt-2">
-              {activeCycle ? "Productos pesados en este ciclo." : "Productos con al menos un conteo registrado."} Se actualiza cada 30 segundos.
-              {liveProgress.inventoried > 0 && liveProgress.totalProducts > 0 && (
-                <span> Te faltan <strong className="text-amber-600">{liveProgress.pending}</strong> de {liveProgress.totalProducts} productos por inventariar.</span>
-              )}
-            </p>
-          </div>
-        )}
-
-        {/* Progress bar */}
-        {activeCycle && (
-          <div className="bg-white rounded-xl border border-slate-200 p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-semibold text-slate-700">{activeCycle.name}</h2>
-              <span className="text-sm font-bold text-blue-600">{pctComplete}%</span>
-            </div>
-            <div className="w-full bg-slate-100 rounded-full h-3 overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-blue-500 to-emerald-500 rounded-full transition-all duration-500"
-                style={{ width: `${pctComplete}%` }}
-              />
-            </div>
-
-            {/* Stats cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">
-              {[
-                { label: "Pendientes", value: stats.pending, color: "text-amber-600", bg: "bg-amber-50" },
-                { label: "Conteados", value: stats.counted + stats.verified, color: "text-blue-600", bg: "bg-blue-50" },
-                { label: "Consumo posterior", value: stats.consumptionAlert, color: "text-red-600", bg: "bg-red-50" },
-                { label: "Total", value: stats.total, color: "text-slate-900", bg: "bg-slate-50" },
-              ].map(s => (
-                <div key={s.label} className={`${s.bg} rounded-lg px-3 py-2.5`}>
-                  <p className="text-xs text-slate-500 mb-0.5">{s.label}</p>
-                  <p className={`text-xl font-bold ${s.color}`}>{s.value}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Recommendations */}
-        {activeCycle && pendingProgress && pendingRecommendationProducts.length > 0 && (
-          <div className="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-xl border border-blue-200 p-4">
-            <div className="flex flex-wrap items-center gap-2 mb-3">
-              <Lightbulb className="w-5 h-5 text-blue-600" />
-              <h2 className="text-sm font-bold text-blue-800">Recomendaciones inteligentes</h2>
-              <span className="text-xs text-blue-500 sm:ml-auto">
-                {recommendationCounts[recommendationFilter]} pendientes en esta selección; muestra hasta {filteredRecommendations.length} para contar.
-              </span>
-              <Button type="button" size="sm" variant="outline" onClick={exportRecommendationsPdf}
-                disabled={filteredRecommendationCandidates.length === 0} className="bg-white">
-                <FileSpreadsheet className="mr-1.5 h-4 w-4" /> Exportar PDF · {Math.min(10, filteredRecommendationCandidates.length)} productos
-              </Button>
-            </div>
-            <div className="mb-4 flex flex-wrap gap-2">
-              {inactivityFilterOptions.map(option => (
-                <Button key={option.value} type="button" size="sm"
-                  variant={recommendationFilter === option.value ? "default" : "outline"}
-                  aria-pressed={recommendationFilter === option.value}
-                  onClick={() => setRecommendationFilter(option.value)}
-                  className={recommendationFilter === option.value ? "bg-blue-700 hover:bg-blue-800" : "bg-white"}>
-                  {option.label} <span className="ml-1 opacity-75">({recommendationCounts[option.value]})</span>
-                </Button>
-              ))}
-            </div>
-            {filteredRecommendations.length === 0 ? (
-              <p className="rounded-lg bg-white/80 px-3 py-5 text-center text-sm text-slate-500">
-                No hay productos pendientes en este rango de inactividad.
-              </p>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
-                {filteredRecommendations.map(product => (
-                  <RecommendationCard key={product.id} rec={product} onUse={(r) => {
-                    setLocation(`/inventory?productId=${encodeURIComponent(r.productId)}&warehouse=Q1`);
-                  }} />
-                ))}
-              </div>
-            )}
+        {activeCycle && everythingCounted && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3">
+            <p className="flex items-center gap-2 text-sm text-emerald-900"><CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" /> Ya se contaron todos los productos del ciclo.</p>
+            {canManage && <Button size="sm" className="h-10 bg-emerald-600 hover:bg-emerald-700" onClick={() => setShowCloseCycle(true)}>Cerrar ciclo</Button>}
           </div>
         )}
 
@@ -773,116 +291,26 @@ export default function InventoryProgressPage() {
           </div>
         )}
 
-        {/* Kanban board */}
         {activeCycle && (
-          <>
-            <div className="flex flex-col sm:flex-row gap-3">
-              <div className="relative flex-1">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                <Input
-                  className="pl-9"
-                  placeholder="Buscar producto por código o nombre..."
-                  value={search}
-                  onChange={e => setSearch(e.target.value)}
-                />
-              </div>
-              <Select value={statusFilter} onValueChange={setStatusFilter}>
-                <SelectTrigger className="w-44">
-                  <SelectValue placeholder="Todos los estados" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">Todos los estados</SelectItem>
-                  <SelectItem value="pending">Pendientes</SelectItem>
-                  <SelectItem value="counted">Conteados</SelectItem>
-                  <SelectItem value="verified">Verificados</SelectItem>
-                  <SelectItem value="consumption_alert">Consumo posterior al conteo</SelectItem>
-                  <SelectItem value="without_movement">Sin consumo observado</SelectItem>
-                  <SelectItem value="skipped">Saltados</SelectItem>
-                </SelectContent>
-              </Select>
+          progressQuery.isError && !progress ? (
+            <div className="flex flex-wrap items-center gap-3 rounded-xl bg-red-50 p-4 text-sm text-red-700">
+              <AlertCircle className="h-5 w-5" /> No se pudieron cargar los productos del ciclo.
+              <Button size="sm" variant="outline" onClick={() => progressQuery.refetch()}>Reintentar</Button>
             </div>
-
-            <div className="bg-white rounded-xl border border-slate-200 p-3 sm:p-4">
-              {progressQuery.isLoading ? (
-                <div className="flex items-center justify-center py-16">
-                  <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
-                </div>
-              ) : progressQuery.isError ? (
-                <div className="flex items-center gap-2 text-red-600 bg-red-50 p-4 rounded-lg">
-                  <AlertCircle className="w-5 h-5" />
-                  <span>Error al cargar productos del ciclo</span>
-                </div>
-              ) : !progress?.products?.length ? (
-                <div className="flex flex-col items-center justify-center py-16 gap-2 text-slate-400">
-                  <PackageX className="w-10 h-10 opacity-30" />
-                  <p className="text-sm font-medium">No hay productos en este estado</p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-4 gap-3 items-start">
-                  {[
-                    { id: "pending", title: "Por inventariar", color: "border-red-300 bg-red-50/60", icon: <Clock className="w-4 h-4 text-red-600" />, rows: progress.products.filter(p => ["pending", "assigned", "without_movement"].includes(p.status)) },
-                    { id: "difference", title: "Por cuadrar", color: "border-rose-300 bg-rose-50/60", icon: <AlertTriangle className="w-4 h-4 text-rose-600" />, rows: progress.products.filter(p => ["counted", "verified"].includes(p.status) && (p.difference === null || Math.abs(p.difference) >= 0.01)) },
-                    { id: "consumption", title: "Recontar · consumo nuevo", color: "border-orange-300 bg-orange-50/60", icon: <TrendingDown className="w-4 h-4 text-orange-600" />, rows: progress.products.filter(p => p.status === "consumption_alert") },
-                    { id: "balanced", title: "Cuadrado", color: "border-emerald-300 bg-emerald-50/60", icon: <CheckCircle2 className="w-4 h-4 text-emerald-600" />, rows: progress.products.filter(p => ["counted", "verified"].includes(p.status) && p.difference !== null && Math.abs(p.difference) < 0.01) },
-                    { id: "skipped", title: "Omitidos", color: "border-slate-300 bg-slate-50", icon: <Minus className="w-4 h-4 text-slate-500" />, rows: progress.products.filter(p => p.status === "skipped") },
-                  ].map(lane => (
-                    <section key={lane.id} className={`rounded-xl border ${lane.color} min-h-36`}>
-                      <div className="sticky top-0 z-10 flex items-center gap-2 rounded-t-xl border-b border-inherit bg-white/90 px-3 py-2.5 backdrop-blur">
-                        {lane.icon}
-                        <h3 className="text-sm font-bold text-slate-800">{lane.title}</h3>
-                        <span className="ml-auto rounded-full bg-white px-2 py-0.5 text-xs font-bold text-slate-600">{lane.rows.length}</span>
-                      </div>
-                      <div className="max-h-[65vh] space-y-2 overflow-y-auto p-2">
-                        {lane.rows.length === 0 ? (
-                          <p className="px-2 py-5 text-center text-xs text-slate-400">Sin productos</p>
-                        ) : lane.rows.map(p => {
-                          const isBalanced = ["counted", "verified"].includes(p.status) && p.difference !== null && Math.abs(p.difference) < 0.01;
-                          const needsAttention = !isBalanced;
-                          return (
-                            <button key={p.id} type="button" onClick={() => setSelectedProduct(p)}
-                              className={`w-full rounded-lg border-l-4 bg-white p-3 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
-                                isBalanced ? "border-l-emerald-500 border-y-emerald-100 border-r-emerald-100" : "border-l-red-500 border-y-red-100 border-r-red-100"
-                              }`}>
-                              <div className="flex items-start gap-2">
-                                <span className="mt-0.5 shrink-0 font-mono text-[11px] font-bold text-slate-500">{p.code}</span>
-                                <span className="ml-auto shrink-0">{isBalanced ? <CheckCircle2 className="h-4 w-4 text-emerald-600" /> : <AlertTriangle className="h-4 w-4 text-red-500" />}</span>
-                              </div>
-                              <p className="mt-1 line-clamp-2 text-sm font-semibold text-slate-900">{p.productName}</p>
-                              <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
-                                <span className="text-slate-500">Saldo NOW</span>
-                                <span className="text-right font-mono font-semibold text-slate-800">{p.currentQuantity === null ? "Sin saldo" : `${p.currentQuantity.toFixed(2)} ${p.unit}`}</span>
-                                <span className="text-slate-500">Físico</span>
-                                <span className="text-right font-mono font-semibold text-slate-800">{p.physicalCount === null ? "Pendiente" : `${p.physicalCount.toFixed(2)} ${p.unit}`}</span>
-                              </div>
-                              <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-slate-100 pt-2 text-[10px] text-slate-500">
-                                <span>{p.countedDate ? `Conteo ${p.countedDate}` : "Sin fecha de conteo"}</span>
-                                {p.countParts > 1 && <span className="font-semibold text-violet-700">· {p.countParts} partes sumadas</span>}
-                                {p.status === "verified" && <span className="font-semibold text-emerald-700">· Verificado</span>}
-                                <span>·</span>
-                                <span>{inactivityBand(p.currentUltimoConsumo)}</span>
-                              </div>
-                              {needsAttention && p.status === "consumption_alert" && (
-                                <p className="mt-2 rounded bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700">NOW reportó consumo después del conteo</p>
-                              )}
-                              {needsAttention && p.status !== "consumption_alert" && p.difference !== null && (
-                                <p className="mt-2 text-xs font-bold text-red-700">Diferencia: {p.difference > 0 ? "+" : ""}{p.difference.toFixed(2)} {p.unit}</p>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  ))}
-                </div>
-              )}
+          ) : !progress ? (
+            <div className="space-y-4" aria-busy="true" aria-label="Cargando productos del ciclo">
+              <div className="h-48 animate-pulse rounded-xl border border-slate-200 bg-white" />
+              <div className="h-96 animate-pulse rounded-xl border border-slate-200 bg-white" />
             </div>
-          </>
+          ) : (
+            <CycleBoard products={progress.products} onCount={goCount} onOpen={setSelectedProduct} onExportPdf={exportCountSheetPdf} />
+          )
         )}
 
         {/* ── Ciclos Anteriores ── */}
         {historyData && historyData.data.length > 0 && (
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Archive className="w-5 h-5 text-slate-500" />
                 <h2 className="text-sm font-bold text-slate-700">Ciclos Anteriores</h2>
@@ -890,26 +318,9 @@ export default function InventoryProgressPage() {
               </div>
               {selectedCycleIds.size >= 2 && (
                 <Button size="sm" variant="outline" className="border-blue-300 text-blue-700"
-                  onClick={async () => {
-                    try {
-                      const res = await fetch(`${BASE}/api/reports/export/consolidated-cycles`, {
-                        method: "POST",
-                        headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                        body: JSON.stringify({ cycleIds: Array.from(selectedCycleIds) }),
-                      });
-                      if (!res.ok) { const e = await res.json(); throw new Error(e.error); }
-                      const blob = await res.blob();
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = `inventario_consolidado_${selectedCycleIds.size}_ciclos.xlsx`;
-                      document.body.appendChild(a); a.click();
-                      document.body.removeChild(a); URL.revokeObjectURL(url);
-                      toast({ title: "Exportación completada", description: "Excel consolidado descargado" });
-                    } catch (e) {
-                      toast({ title: "Error", description: String(e), variant: "destructive" });
-                    }
-                  }}>
+                  onClick={() => downloadFile(`${BASE}/api/reports/export/consolidated-cycles`, `inventario_consolidado_${selectedCycleIds.size}_ciclos.xlsx`, {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cycleIds: Array.from(selectedCycleIds) }),
+                  }).catch(showExportError)}>
                   <FileSpreadsheet className="w-4 h-4 mr-1.5" />
                   Exportar Combinado ({selectedCycleIds.size})
                 </Button>
@@ -917,9 +328,10 @@ export default function InventoryProgressPage() {
             </div>
             <div className="divide-y divide-slate-100">
               {historyData.data.map(hc => (
-                <div key={hc.id} className="px-5 py-3 flex items-center gap-4 hover:bg-slate-50/50 transition-colors">
+                <div key={hc.id} className="px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-1 hover:bg-slate-50/50 transition-colors">
                   <input
                     type="checkbox"
+                    aria-label={`Seleccionar ${hc.name} para combinar`}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                     checked={selectedCycleIds.has(hc.id)}
                     onChange={(e) => {
@@ -931,7 +343,8 @@ export default function InventoryProgressPage() {
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-semibold text-slate-900">{hc.name}</p>
                     <p className="text-xs text-slate-500">
-                      {hc.totalProducts} productos · {hc.countedProducts} conteados · {hc.withoutMovement} s/m
+                      {hc.totalProducts} productos · {hc.countedProducts} conteados
+                      {hc.withoutMovement > 0 && <span> · {hc.withoutMovement} sin movimiento</span>}
                       {hc.pending > 0 && <span className="text-amber-600"> · {hc.pending} pendientes</span>}
                       {hc.skipped > 0 && <span> · {hc.skipped} omitidos</span>}
                       {hc.consumptionAlert > 0 && <span className="text-red-600"> · {hc.consumptionAlert} con consumo posterior</span>}
@@ -945,20 +358,7 @@ export default function InventoryProgressPage() {
                       Ver Resumen
                     </Button>
                     <Button variant="ghost" size="sm" className="h-7 text-xs"
-                      onClick={async () => {
-                        const url = `${BASE}/api/reports/export/inventory-cycle-progress?cycleId=${hc.id}`;
-                        try {
-                          const res = await fetch(url, { headers: { ...getAuthHeaders() } });
-                          if (!res.ok) { const e = await res.json(); throw new Error(e.error); }
-                          const blob = await res.blob();
-                          const blobUrl = URL.createObjectURL(blob);
-                          const a = document.createElement("a");
-                          a.href = blobUrl;
-                          a.download = `inventario_${hc.name.replace(/[^a-zA-Z0-9]/g, "_")}.xlsx`;
-                          document.body.appendChild(a); a.click();
-                          document.body.removeChild(a); URL.revokeObjectURL(blobUrl);
-                        } catch (e) { toast({ title: "Error", description: String(e), variant: "destructive" }); }
-                      }}>
+                      onClick={() => exportCycle(hc.id, hc.name).catch(showExportError)}>
                       <FileSpreadsheet className="w-3.5 h-3.5 mr-1" /> Exportar
                     </Button>
                   </div>
@@ -969,73 +369,8 @@ export default function InventoryProgressPage() {
         )}
       </div>
 
-      {/* Product detail card */}
-      <Dialog open={!!selectedProduct} onOpenChange={open => { if (!open) setSelectedProduct(null); }}>
-        <DialogContent className="max-w-xl">
-          {selectedProduct && (
-            <>
-              <DialogHeader>
-                <DialogDescription className="sr-only">
-                  Saldo actual, conteo físico, diferencias, último consumo y ubicación del producto.
-                </DialogDescription>
-                <DialogTitle className="pr-6 text-left">
-                  <span className="mr-2 font-mono text-sm text-slate-500">{selectedProduct.code}</span>
-                  {selectedProduct.productName}
-                </DialogTitle>
-              </DialogHeader>
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  {statusBadge(selectedProduct.status)}
-                  <Badge variant="outline">Almacén Q1</Badge>
-                  <Badge variant="outline">{selectedProduct.unit}</Badge>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                    <p className="flex items-center gap-1.5 text-xs text-slate-500"><Scale className="h-3.5 w-3.5" /> Saldo NOW actual</p>
-                    <p className="mt-1 font-mono text-lg font-bold text-slate-900">
-                      {selectedProduct.currentQuantity === null ? "Sin dato" : `${selectedProduct.currentQuantity.toFixed(3)} ${selectedProduct.unit}`}
-                    </p>
-                    <p className="mt-1 text-[11px] text-slate-500">Actualizado: {selectedProduct.currentBalanceDate ?? "sin saldo cargado"}</p>
-                  </div>
-                  <div className={`rounded-lg border p-3 ${selectedProduct.physicalCount !== null ? "border-emerald-200 bg-emerald-50" : "border-red-200 bg-red-50"}`}>
-                    <p className="flex items-center gap-1.5 text-xs text-slate-500"><CheckCircle2 className="h-3.5 w-3.5" /> Saldo físico</p>
-                    <p className="mt-1 font-mono text-lg font-bold text-slate-900">
-                      {selectedProduct.physicalCount === null ? "Pendiente" : `${selectedProduct.physicalCount.toFixed(3)} ${selectedProduct.unit}`}
-                    </p>
-                    <p className="mt-1 text-[11px] text-slate-500">Fecha de conteo: {selectedProduct.countedDate ?? "aún no inventariado"}{selectedProduct.countParts > 1 ? ` · suma de ${selectedProduct.countParts} partes` : ""}</p>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 p-3 text-sm sm:grid-cols-2">
-                  <div><span className="text-slate-500">Diferencia:</span> <strong className={selectedProduct.difference !== null && Math.abs(selectedProduct.difference) < 0.01 ? "text-emerald-700" : "text-red-700"}>{selectedProduct.difference === null ? "sin conteo" : `${selectedProduct.difference > 0 ? "+" : ""}${selectedProduct.difference.toFixed(3)} ${selectedProduct.unit}`}</strong></div>
-                  <div><span className="text-slate-500">Saldo al iniciar ciclo:</span> <strong>{selectedProduct.initialQuantity === null ? "sin dato" : `${selectedProduct.initialQuantity.toFixed(3)} ${selectedProduct.unit}`}</strong></div>
-                  <div><span className="text-slate-500">Último consumo NOW:</span> <strong>{selectedProduct.currentUltimoConsumo ?? "sin fecha confiable"}</strong></div>
-                  <div><span className="text-slate-500">Antigüedad:</span> <strong>{inactivityBand(selectedProduct.currentUltimoConsumo)}</strong></div>
-                  <div className="sm:col-span-2"><span className="text-slate-500"><MapPin className="mr-1 inline h-3.5 w-3.5" />Ubicaciones NOW:</span> <strong>{selectedProduct.location || "sin ubicación registrada"}</strong></div>
-                </div>
-                {selectedProduct.status === "consumption_alert" && (
-                  <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    NOW registró un consumo posterior al conteo físico. Vuelve a pesarlo para actualizar el saldo vigilado.
-                  </div>
-                )}
-                {selectedProduct.notes && <p className="text-sm text-slate-600">Observaciones: {selectedProduct.notes}</p>}
-              </div>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => setSelectedProduct(null)}>Cerrar</Button>
-                {canManage && selectedProduct.status === "counted" && selectedProduct.physicalCount !== null && (
-                  <Button variant="outline" className="border-emerald-300 text-emerald-700" disabled={verifyMutation.isPending}
-                    onClick={() => verifyMutation.mutate(selectedProduct.productId)}>
-                    <CheckCircle2 className="mr-2 h-4 w-4" /> Marcar verificado
-                  </Button>
-                )}
-                <Button onClick={() => setLocation(`/inventory?productId=${encodeURIComponent(selectedProduct.productId)}&warehouse=Q1`)}>
-                  <Target className="mr-2 h-4 w-4" /> {selectedProduct.physicalCount === null || selectedProduct.status === "consumption_alert" ? "Inventariar ahora" : "Volver a inventariar"}
-                </Button>
-              </DialogFooter>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+      <ProductDetailDialog product={selectedProduct} canVerify={canManage} verifying={verifyMutation.isPending}
+        onVerify={product => verifyMutation.mutate(product.productId)} onCount={goCount} onClose={() => setSelectedProduct(null)} />
 
       {/* Safe Q1 reset: archive first, then create the clean board */}
       <AlertDialog open={showResetDialog} onOpenChange={open => { if (!open) { setShowResetDialog(false); setResetConfirmation(""); } }}>
@@ -1109,74 +444,6 @@ export default function InventoryProgressPage() {
               Iniciar Ciclo
             </Button>
           </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Detect no movement dialog */}
-      <Dialog open={showDetectNoMovement} onOpenChange={o => { if (!o) { setShowDetectNoMovement(false); setDetectResult(null); setSelectedBatchId(""); } }}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Radio className="w-5 h-5 text-slate-600" /> Detectar "Sin Movimiento"
-            </DialogTitle>
-            <DialogDescription className="sr-only">Revisa movimientos recientes para identificar productos que siguen pendientes de conteo.</DialogDescription>
-          </DialogHeader>
-          {detectResult ? (
-            <div className="space-y-4">
-              <div className="bg-emerald-50 rounded-lg p-4 text-center">
-                <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                <p className="text-lg font-bold text-emerald-700">{detectResult.marked} productos</p>
-                <p className="text-sm text-emerald-600">marcados como "sin movimiento"</p>
-                <p className="text-xs text-emerald-500 mt-1">de {detectResult.total} productos pendientes revisados</p>
-              </div>
-              <p className="text-xs text-slate-500 text-center">
-                Estos productos mantuvieron su <strong>último consumo</strong> y <strong>cantidad</strong> sin cambios
-                entre el saldo inicial y el actual. No es necesario contarlos físicamente.
-              </p>
-              <Button className="w-full" onClick={() => { setShowDetectNoMovement(false); setDetectResult(null); }}>
-                Cerrar
-              </Button>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <p className="text-sm text-slate-600">
-                El sistema comparará el <strong>último consumo</strong> y la <strong>cantidad</strong> de cada
-                producto pendiente con los valores del saldo actual (o de un batch específico).
-              </p>
-              <div>
-                <Label>Batch de saldo (opcional)</Label>
-                <Select value={selectedBatchId} onValueChange={setSelectedBatchId}>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Usar el saldo más reciente" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">Más reciente (sin filtrar)</SelectItem>
-                    {balanceDates.map(d => (
-                      <SelectItem key={d.batchId} value={d.batchId}>
-                        {d.balanceDate} · {d.batchId.slice(0, 8)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="bg-amber-50 rounded-lg p-3 text-xs text-amber-700">
-                <p className="font-semibold mb-1">¿Cómo funciona?</p>
-                <p>Si un producto tiene el mismo <strong>último consumo</strong> y la misma
-                <strong>cantidad</strong> que cuando se creó el ciclo, significa que no tuvo
-                movimiento y puedes saltarte su conteo físico.</p>
-              </div>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => setShowDetectNoMovement(false)}
-                  disabled={detectNoMovementMutation.isPending}>Cancelar</Button>
-                <Button onClick={() => detectNoMovementMutation.mutate()}
-                  disabled={detectNoMovementMutation.isPending}
-                  className="bg-blue-600 hover:bg-blue-700">
-                  {detectNoMovementMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-                  Detectar
-                </Button>
-              </DialogFooter>
-            </div>
-          )}
         </DialogContent>
       </Dialog>
 
@@ -1306,19 +573,8 @@ export default function InventoryProgressPage() {
                 <Button className="bg-amber-600 hover:bg-amber-700"
                   onClick={async () => {
                     if (closeOptions.exportBeforeClose && activeCycle) {
-                      const url = `${BASE}/api/reports/export/inventory-cycle-progress?cycleId=${activeCycle.id}`;
-                      try {
-                        const res = await fetch(url, { headers: { ...getAuthHeaders() } });
-                        if (res.ok) {
-                          const blob = await res.blob();
-                          const blobUrl = URL.createObjectURL(blob);
-                          const a = document.createElement("a");
-                          a.href = blobUrl;
-                          a.download = `inventario_${activeCycle.name.replace(/[^a-zA-Z0-9]/g, "_")}.xlsx`;
-                          document.body.appendChild(a); a.click();
-                          document.body.removeChild(a); URL.revokeObjectURL(blobUrl);
-                        }
-                      } catch { /* best effort */ }
+                      // Si el Excel falla no se cierra: la persona pidió tenerlo antes.
+                      try { await exportCycle(activeCycle.id, activeCycle.name); } catch (e) { showExportError(e); return; }
                     }
                     closeCycleMutation.mutate();
                   }}
@@ -1423,30 +679,6 @@ export default function InventoryProgressPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* Delete cycle dialog */}
-      <AlertDialog open={!!deleteTarget} onOpenChange={o => { if (!o) setDeleteTarget(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>¿Eliminar ciclo?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Se eliminará el ciclo <strong>{deleteTarget?.name}</strong> y todo su progreso.
-              Esta acción no se puede deshacer.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleteCycleMutation.isPending}>Cancelar</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-red-600 hover:bg-red-700"
-              onClick={() => deleteTarget && deleteCycleMutation.mutate(deleteTarget.id)}
-              disabled={deleteCycleMutation.isPending}
-            >
-              {deleteCycleMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-              Eliminar
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </AppLayout>
   );
 }

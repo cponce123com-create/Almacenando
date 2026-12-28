@@ -152,7 +152,7 @@ export default function TomaDeInventarioPage() {
   const refreshCounts = () => {
     for (const key of [
       "/api/inventory", "/api/inventory/stats", "/api/inventory/product-count", "/api/inventory/count-context", "/api/reports/summary", "/api/locations",
-      "active-cycle", "cycle-progress", "cycle-pending-progress", "inventory-live-progress",
+      "active-cycle", "cycle-progress",
     ]) void qc.invalidateQueries({ queryKey: [key] });
   };
 
@@ -359,6 +359,12 @@ export default function TomaDeInventarioPage() {
   // Open the selected product directly when arriving from the Q1 inventory board.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    if (params.has("nuevo")) { // botón "Registrar conteo" del tablero
+      setSelectedWarehouse("Q1");
+      setShowForm(true);
+      window.history.replaceState({}, "", window.location.pathname);
+      return;
+    }
     const requestedProductId = params.get("productId");
     if (!requestedProductId || !products.some(product => product.id === requestedProductId)) return;
     setSelectedWarehouse("Q1");
