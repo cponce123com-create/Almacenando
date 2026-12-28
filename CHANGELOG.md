@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-28 — Conteo Cíclico: ordenar y filtrar por columna
+
+- Cada columna se ordena con un clic en su título: ascendente, descendente y de vuelta al orden sugerido.
+- El embudo de cada columna filtra como en Excel: lista de valores para marcar con buscador, o desde/hasta en las cantidades.
+- Código, ubicación, estado y fecha del conteo pasan a ser columnas propias. Los títulos quedan fijos al bajar.
+- Cada tarjeta de estado recuerda su orden y sus filtros. La hoja PDF sale con lo que se ve y en ese orden.
+- Los filtros de columna reemplazan a los selectores "Antigüedad" y "Ordenar por", y al agrupado por ubicación.
+
 ## 2026-12-28 — Tablero de Conteo Cíclico más claro
 
 - Un solo avance con barra por estado; las tarjetas de estado filtran la lista. Reemplazan a las dos barras de progreso y a las columnas.

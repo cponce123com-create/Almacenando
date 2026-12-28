@@ -2,12 +2,14 @@
  * inventory-cycle-board.tsx — avance y lista de productos del conteo cíclico.
  * Las tarjetas de estado son a la vez el resumen y el filtro de la lista.
  */
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronRight, FileText, PackageX, Search, Target, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { todayPeru } from "@/lib/date";
+import { ColumnHeader } from "@/components/ColumnHeader";
+import { EMPTY_VIEW, collator, describeFilters, filterRows, isActive, normalize, sortRows, type Column, type TableView } from "@/lib/table-view";
 
 export interface CycleProduct {
   id: string; cycleId: string; productId: string;
@@ -53,20 +55,11 @@ function daysSinceConsumption(date: string | null | undefined): number | null {
   return Number.isFinite(days) ? Math.max(0, days) : null;
 }
 
-const INACTIVITY = [
-  { value: "all", label: "Antigüedad", min: 0, max: Infinity },
-  { value: "3-6", label: "3 a 6 meses", min: 90, max: 180 },
-  { value: "6-9", label: "6 a 9 meses", min: 180, max: 270 },
-  { value: "9-12", label: "9 a 12 meses", min: 270, max: 365 },
-  { value: "12+", label: "Más de 12 meses", min: 365, max: Infinity },
-  { value: "unknown", label: "Sin fecha", min: 0, max: 0 },
-];
-function matchesInactivity(product: CycleProduct, value: string): boolean {
-  if (value === "all") return true;
-  const days = daysSinceConsumption(product.currentUltimoConsumo);
-  if (value === "unknown") return days === null;
-  const range = INACTIVITY.find(option => option.value === value);
-  return days !== null && !!range && days >= range.min && days < range.max;
+const AGES = ["Menos de 3 meses", "3 a 6 meses", "6 a 9 meses", "9 a 12 meses", "Más de 12 meses", "Sin fecha"];
+function ageRange(date: string | null | undefined): string {
+  const days = daysSinceConsumption(date);
+  if (days === null) return "Sin fecha";
+  return AGES[days < 90 ? 0 : days < 180 ? 1 : days < 270 ? 2 : days < 365 ? 3 : 4]!;
 }
 
 function consumptionAge(date: string | null | undefined): string {
@@ -83,37 +76,56 @@ const signed = (value: number) => `${value > 0 ? "+" : ""}${fmt(value)}`;
 const systemAtCount = (p: CycleProduct) => p.physicalCount !== null && p.difference !== null ? Number((p.physicalCount - p.difference).toFixed(3)) : null;
 const differenceColor = (value: number | null) => value === null ? "text-slate-500" : Math.abs(value) < 0.01 ? "text-emerald-700" : value > 0 ? "text-blue-700" : "text-rose-700";
 
+// ── Columnas ──────────────────────────────────────────────────────────────────
+
+const AZ: [string, string] = ["Ordenar de A a Z", "Ordenar de Z a A"];
+const LOW_HIGH: [string, string] = ["Ordenar de menor a mayor", "Ordenar de mayor a menor"];
+const OLD_NEW: [string, string] = ["Más antiguo primero", "Más reciente primero"];
+const isUncounted = (lane: Lane) => lane === "pending" || lane === "skipped";
+
+const COLUMNS = {
+  code: { id: "code", title: "Código", value: p => p.code, facet: p => p.code, sortLabels: AZ, className: "lg:w-[6.5rem]" },
+  name: { id: "name", title: "Producto", value: p => p.productName, facet: p => p.productName, sortLabels: AZ },
+  lane: { id: "lane", title: "Estado", value: p => LANE_ORDER.indexOf(laneOf(p)), facet: p => LANES[laneOf(p)].title, facetOrder: LANE_ORDER.map(lane => LANES[lane].title), sortLabels: ["Por contar primero", "Por contar al final"], className: "lg:w-[7.5rem]" },
+  location: { id: "location", title: "Ubicación", value: p => p.location || null, facet: p => p.location || "Sin ubicación", sortLabels: AZ, className: "lg:w-[7.5rem]" },
+  consumption: { id: "consumption", title: "Último consumo", value: p => daysSinceConsumption(p.currentUltimoConsumo) === null ? null : p.currentUltimoConsumo, facet: p => ageRange(p.currentUltimoConsumo), facetOrder: AGES, sortLabels: OLD_NEW, className: "lg:w-44" },
+  counted: { id: "counted", title: "Contado", value: p => p.countedDate, facet: p => p.countedDate ?? "Sin fecha", sortLabels: OLD_NEW, className: "lg:w-[7.5rem]" },
+  now: { id: "now", title: "Saldo NOW", value: p => p.currentQuantity, range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-36" },
+  system: { id: "system", title: "Sistema", value: p => isUncounted(laneOf(p)) ? p.currentQuantity : systemAtCount(p), range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-[7.5rem]" },
+  physical: { id: "physical", title: "Físico", value: p => p.physicalCount, range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-[7.5rem]" },
+  difference: { id: "difference", title: "Diferencia", value: p => p.difference, facet: differenceKind, facetOrder: ["Falta", "Sobra", "Sin diferencia", "Sin comparar"], sortLabels: ["Faltantes primero", "Sobrantes primero"], align: "right", className: "lg:w-[7.5rem]" },
+} satisfies Record<string, Column<CycleProduct>>;
+
+function differenceKind(p: CycleProduct): string {
+  if (p.difference === null) return "Sin comparar";
+  return Math.abs(p.difference) < 0.01 ? "Sin diferencia" : p.difference < 0 ? "Falta" : "Sobra";
+}
+
+function columnsOf(view: View): Column<CycleProduct>[] {
+  const { code, name, lane, location, consumption, counted, now, system, physical, difference } = COLUMNS;
+  if (view === "all") return [code, name, lane, location, system, physical, difference];
+  return isUncounted(view) ? [code, name, location, consumption, now] : [code, name, location, counted, system, physical, difference];
+}
+
+/** Orden sin elegir columna: primero lo que más conviene atender. */
+function suggested(a: CycleProduct, b: CycleProduct): number {
+  const lane = laneOf(a);
+  const byLane = LANE_ORDER.indexOf(lane) - LANE_ORDER.indexOf(laneOf(b));
+  if (byLane) return byLane;
+  // Pendientes: los que llevan más tiempo quietos. Contados: la diferencia más grande.
+  const order = lane === "pending" ? b.priority - a.priority : Math.abs(b.difference ?? 0) - Math.abs(a.difference ?? 0);
+  return order || collator.compare(a.code, b.code);
+}
+
 // ── Preferencias de la vista: se conservan al ir a contar y volver ────────────
 
-type Sort = "suggested" | "location" | "code";
-interface ViewState { view: View | null; sort: Sort; inactivity: string }
-const VIEW_KEY = "cycle_board_view";
+/** Cada tarjeta es su propia tabla, con su orden y sus filtros. */
+interface ViewState { view: View | null; tables: Partial<Record<View, TableView>> }
+const VIEW_KEY = "cycle_board_table";
 function loadView(): ViewState {
-  const fallback: ViewState = { view: null, sort: "suggested", inactivity: "all" };
+  const fallback: ViewState = { view: null, tables: {} };
   try { return { ...fallback, ...JSON.parse(sessionStorage.getItem(VIEW_KEY) ?? "{}") }; } catch { return fallback; }
 }
-
-const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
-const normalize = (text: string) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-
-function compareBy(sort: Sort) {
-  return (a: CycleProduct, b: CycleProduct) => {
-    if (sort === "location") {
-      if (!a.location !== !b.location) return a.location ? -1 : 1;
-      const order = collator.compare(a.location ?? "", b.location ?? "");
-      if (order) return order;
-    }
-    if (sort === "suggested") {
-      const lane = laneOf(a);
-      // Pendientes: los que llevan más tiempo quietos. Contados: la diferencia más grande.
-      const order = lane === "pending" ? b.priority - a.priority : Math.abs(b.difference ?? 0) - Math.abs(a.difference ?? 0);
-      if (order) return order;
-    }
-    return collator.compare(a.code, b.code);
-  };
-}
-
-interface Section { key: string; title?: string; dot?: string; lane: Lane; rows: CycleProduct[] }
 
 // ── Tablero ───────────────────────────────────────────────────────────────────
 
@@ -126,7 +138,6 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
 }) {
   const [state, setState] = useState(loadView);
   const [search, setSearch] = useState("");
-  const update = (change: Partial<ViewState>) => setState(current => ({ ...current, ...change }));
   useEffect(() => { try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(state)); } catch { /* sin espacio */ } }, [state]);
 
   const byLane = useMemo(() => {
@@ -146,24 +157,19 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
     byLane.recount.length > 0 && `${byLane.recount.length} por recontar`,
   ].filter(Boolean).join(" y ");
 
-  const sections = useMemo<Section[]>(() => {
+  const columns = useMemo(() => columnsOf(view), [view]);
+  const table = state.tables[view] ?? EMPTY_VIEW;
+  const updateTable = (change: (current: TableView) => TableView) =>
+    setState(current => ({ ...current, tables: { ...current.tables, [view]: change(current.tables[view] ?? EMPTY_VIEW) } }));
+
+  const source = view === "all" ? products : byLane[view];
+  const found = useMemo(() => {
     const words = normalize(search).split(/\s+/).filter(Boolean);
-    const pick = (rows: CycleProduct[]) => rows
-      .filter(p => { const text = normalize(`${p.code} ${p.productName} ${p.location ?? ""}`); return words.every(word => text.includes(word)); })
-      .sort(compareBy(state.sort));
-    if (view === "all") {
-      return LANE_ORDER.map(lane => ({ key: lane, title: LANES[lane].title, dot: LANES[lane].dot, lane, rows: pick(byLane[lane]) }))
-        .filter(section => section.rows.length > 0);
-    }
-    const rows = pick(byLane[view]).filter(p => view !== "pending" || matchesInactivity(p, state.inactivity));
-    if (state.sort !== "location") return rows.length ? [{ key: view, lane: view, rows }] : [];
-    const groups = new Map<string, CycleProduct[]>();
-    for (const row of rows) { const key = row.location || "Sin ubicación registrada"; groups.set(key, [...(groups.get(key) ?? []), row]); }
-    return [...groups].map(([title, groupRows]) => ({ key: title, title, lane: view, rows: groupRows }));
-  }, [byLane, view, search, state.sort, state.inactivity]);
-  const visible = sections.flatMap(section => section.rows);
-  const inactivityLabel = INACTIVITY.find(option => option.value === state.inactivity)?.label ?? "";
-  const filtered = search.trim() !== "" || (view === "pending" && state.inactivity !== "all");
+    return source.filter(p => { const text = normalize(`${p.code} ${p.productName} ${p.location ?? ""}`); return words.every(word => text.includes(word)); });
+  }, [source, search]);
+  const visible = useMemo(() => sortRows(filterRows(found, columns, table.filters), columns, table.sort, suggested), [found, columns, table]);
+  const filtered = search.trim() !== "" || columns.some(column => isActive(table.filters[column.id]));
+  const clearFilters = () => { setSearch(""); updateTable(current => ({ ...current, filters: {} })); };
 
   const cards: Array<{ view: View; title: string; dot?: string; count: number }> = [
     ...LANE_ORDER.filter(lane => lane !== "skipped" || byLane.skipped.length > 0)
@@ -191,7 +197,7 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
         </div>
         <div className="mt-4 grid grid-cols-3 gap-2 sm:auto-cols-fr sm:grid-flow-col sm:grid-cols-none">
           {cards.map(card => (
-            <button key={card.view} type="button" aria-pressed={view === card.view} onClick={() => update({ view: card.view })}
+            <button key={card.view} type="button" aria-pressed={view === card.view} onClick={() => setState(current => ({ ...current, view: card.view }))}
               className={`min-h-16 rounded-lg border px-3 py-2 text-left transition-colors ${view === card.view
                 ? "border-teal-700 bg-teal-50 ring-1 ring-teal-700" : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"}`}>
               <span className="flex items-center gap-1.5 text-xs text-slate-600">
@@ -205,88 +211,106 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
 
       <section aria-label="Productos del ciclo" className="rounded-xl border border-slate-200 bg-white">
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 p-3">
-          <div className="relative min-w-full flex-1 sm:min-w-56">
+          <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <Input className="h-10 bg-white pl-9 pr-9" aria-label="Buscar producto" placeholder="Buscar por código, nombre o ubicación..." value={search} onChange={e => setSearch(e.target.value)} />
             {search && <button type="button" aria-label="Borrar búsqueda" onClick={() => setSearch("")} className="absolute right-0 top-0 flex h-10 w-9 items-center justify-center text-slate-400 hover:text-slate-700"><X className="h-4 w-4" /></button>}
           </div>
           {view === "pending" && (
-            <select aria-label="Tiempo sin consumo" value={state.inactivity} onChange={e => update({ inactivity: e.target.value })}
-              className="h-10 min-w-0 flex-1 rounded-md border border-input bg-white px-2 text-sm sm:flex-none">
-              {INACTIVITY.map(option => (
-                <option key={option.value} value={option.value}>{option.label}{option.value !== "all" && ` (${byLane.pending.filter(p => matchesInactivity(p, option.value)).length})`}</option>
-              ))}
-            </select>
-          )}
-          <span className="hidden pl-1 text-sm text-slate-500 sm:inline" aria-hidden>Ordenar por</span>
-          <select aria-label="Ordenar por" value={state.sort} onChange={e => update({ sort: e.target.value as Sort })}
-            className="h-10 min-w-0 flex-1 rounded-md border border-input bg-white px-2 text-sm sm:flex-none">
-            <option value="suggested">Sugerido</option>
-            <option value="location">Ubicación</option>
-            <option value="code">Código</option>
-          </select>
-          {view === "pending" && (
             <Button type="button" variant="outline" className="h-10 max-sm:w-10 max-sm:p-0" aria-label="Hoja PDF para contar" disabled={visible.length === 0}
-              onClick={() => onExportPdf(visible, state.inactivity === "all" ? "Todos" : inactivityLabel)} title="Hoja para anotar a mano los primeros 10 productos de la lista">
+              onClick={() => onExportPdf(visible, describeFilters(columns, table.filters) || "Todos")} title="Hoja para anotar a mano los primeros 10 productos de la lista">
               <FileText className="h-4 w-4 sm:mr-1.5" /> <span className="max-sm:hidden">Hoja PDF</span>
             </Button>
           )}
+          {(filtered || table.sort) && (
+            <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-600">
+              <span role="status">{filtered ? `${visible.length} de ${source.length} productos` : `${source.length} productos`}</span>
+              {filtered && <button type="button" className="min-h-8 font-medium text-teal-800 hover:underline" onClick={clearFilters}>Quitar filtros</button>}
+              {table.sort && <button type="button" className="min-h-8 font-medium text-teal-800 hover:underline" onClick={() => updateTable(current => ({ ...current, sort: null }))}>Volver al orden sugerido</button>}
+            </div>
+          )}
         </div>
 
-        {visible.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 px-4 py-14 text-center text-sm text-slate-500">
-            {filtered ? <PackageX className="h-8 w-8 text-slate-300" /> : <CheckCircle2 className="h-8 w-8 text-emerald-500" />}
-            <p>{filtered ? "Ningún producto coincide con el filtro." : view === "all" ? "El ciclo no tiene productos." : LANES[view].empty}</p>
-            {filtered && <Button variant="outline" size="sm" onClick={() => { setSearch(""); update({ inactivity: "all" }); }}>Quitar filtros</Button>}
-          </div>
-        ) : sections.map((section, index) => (
-          <Fragment key={section.key}>
-            {section.title && (
-              <h3 className="flex items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2 font-sans text-sm font-semibold text-slate-700">
-                {section.dot && <span className={`h-2 w-2 rounded-full ${section.dot}`} aria-hidden />}
-                {section.title} <span className="font-normal text-slate-500">{section.rows.length}</span>
-              </h3>
-            )}
-            {(index === 0 || view === "all") && <ColumnTitles lane={section.lane} />}
-            <ul className="divide-y divide-slate-100 border-b border-slate-100 last:border-b-0">
-              {section.rows.map(product => <ProductRow key={product.id} product={product} lane={section.lane} onCount={onCount} onOpen={onOpen} />)}
-            </ul>
-          </Fragment>
-        ))}
+        {/* Alto limitado en computadora para que los títulos queden fijos al bajar, como en Excel */}
+        <div className="lg:max-h-[calc(100vh-7rem)] lg:overflow-auto">
+          <table className="w-full border-separate border-spacing-0 text-left text-sm max-lg:block lg:min-w-[59rem] lg:table-fixed">
+            <thead className="max-lg:block">
+              <tr className="max-lg:flex max-lg:gap-2 max-lg:overflow-x-auto max-lg:border-b max-lg:border-slate-200 max-lg:p-3">
+                {columns.map(column => (
+                  <ColumnHeader key={`${view}-${column.id}`} column={column} rows={filterRows(found, columns, table.filters, column.id)}
+                    sort={table.sort} filter={table.filters[column.id]}
+                    onSort={sort => updateTable(current => ({ ...current, sort }))}
+                    onFilter={filter => updateTable(current => {
+                      const filters = { ...current.filters };
+                      if (filter) filters[column.id] = filter; else delete filters[column.id];
+                      return { ...current, filters };
+                    })} />
+                ))}
+                <th scope="col" className="hidden border-b border-slate-200 bg-slate-50 lg:sticky lg:top-0 lg:z-10 lg:table-cell lg:w-28"><span className="sr-only">Acción</span></th>
+              </tr>
+            </thead>
+            <tbody className="max-lg:block">
+              {visible.map(product => <ProductRow key={product.id} product={product} columns={columns} showLane={view === "all"} onCount={onCount} onOpen={onOpen} />)}
+            </tbody>
+          </table>
+          {visible.length === 0 && (
+            <div className="flex flex-col items-center gap-2 px-4 py-14 text-center text-sm text-slate-500">
+              {filtered ? <PackageX className="h-8 w-8 text-slate-300" /> : <CheckCircle2 className="h-8 w-8 text-emerald-500" />}
+              <p>{filtered ? "Ningún producto coincide con el filtro." : view === "all" ? "El ciclo no tiene productos." : LANES[view].empty}</p>
+            </div>
+          )}
+        </div>
       </section>
     </div>
   );
 }
 
-const GRID = "lg:grid lg:grid-cols-[minmax(0,1fr)_8rem_8rem_8rem] lg:items-center lg:gap-4";
-
-function ColumnTitles({ lane }: { lane: Lane }) {
-  const titles = lane === "pending" || lane === "skipped" ? ["Ubicación", "Último consumo", "Saldo NOW"] : ["Sistema al contar", "Físico", "Diferencia"];
-  return (
-    <div aria-hidden className="hidden border-b border-slate-100 px-4 py-2 text-xs text-slate-500 lg:flex lg:gap-4">
-      <div className={`flex-1 ${GRID}`}>
-        <span>Producto</span>
-        {titles.map((title, index) => <span key={title} className={lane === "pending" && index < 2 ? "" : "text-right"}>{title}</span>)}
-      </div>
-      <span className="w-28" />
-    </div>
-  );
+function LaneTag({ lane }: { lane: Lane }) {
+  return <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span className={`h-2 w-2 shrink-0 rounded-full ${LANES[lane].dot}`} aria-hidden />{LANES[lane].title}</span>;
 }
 
-function ProductRow({ product: p, lane, onCount, onOpen }: {
-  product: CycleProduct; lane: Lane; onCount: (p: CycleProduct) => void; onOpen: (p: CycleProduct) => void;
+function Cell({ column, product: p }: { column: string; product: CycleProduct }) {
+  const quantity = (value: number | null, strong = false) => value === null ? <span className="text-slate-400">—</span>
+    : <span className={`font-mono tabular-nums ${strong ? "font-semibold text-slate-900" : ""}`}>{fmt(value)} <span className="font-sans text-xs text-slate-500">{p.unit}</span></span>;
+  switch (column) {
+    case "code": return <span className="font-mono text-xs">{p.code}</span>;
+    case "lane": return <LaneTag lane={laneOf(p)} />;
+    case "location": return p.location ? <>{p.location}</> : <span className="text-slate-400">Sin ubicación</span>;
+    case "consumption": return <span title={p.currentUltimoConsumo ?? undefined} className={isOld(p) ? "font-medium text-amber-800" : ""}>{consumptionAge(p.currentUltimoConsumo)}</span>;
+    case "counted": return <>{p.countedDate ?? "Sin fecha"}</>;
+    case "now": case "system": return quantity(COLUMNS[column].value(p));
+    case "physical": return quantity(p.physicalCount, true);
+    case "difference": return (
+      <span className={`font-mono font-semibold tabular-nums ${differenceColor(p.difference)}`}>
+        {p.difference === null ? "—" : Math.abs(p.difference) < 0.01 ? "0" : signed(p.difference)}
+      </span>
+    );
+    default: return null;
+  }
+}
+
+const isOld = (p: CycleProduct) => (daysSinceConsumption(p.currentUltimoConsumo) ?? 0) >= 365;
+
+function ProductRow({ product: p, columns, showLane, onCount, onOpen }: {
+  product: CycleProduct; columns: Column<CycleProduct>[]; showLane: boolean; onCount: (p: CycleProduct) => void; onOpen: (p: CycleProduct) => void;
 }) {
-  const uncounted = lane === "pending" || lane === "skipped";
+  const lane = laneOf(p);
   const age = consumptionAge(p.currentUltimoConsumo);
-  const old = (daysSinceConsumption(p.currentUltimoConsumo) ?? 0) >= 365;
+  const cell = "border-b border-slate-100 lg:px-3 lg:py-2.5";
   return (
-    <li className="flex items-center gap-3 px-4 py-2.5 hover:bg-slate-50 lg:gap-4">
-      <button type="button" onClick={() => onOpen(p)} aria-label={`Ver detalle de ${p.productName}`} className={`min-w-0 flex-1 rounded text-left ${GRID}`}>
-        <span className="block min-w-0">
-          <span className="block text-sm font-semibold leading-snug text-slate-900">{p.productName}</span>
+    // El clic en cualquier parte de la fila abre el detalle; el del nombre llega aquí también con el teclado.
+    <tr onClick={() => onOpen(p)} className="cursor-pointer hover:bg-slate-50 max-lg:flex max-lg:items-center max-lg:gap-3 max-lg:border-b max-lg:border-slate-100 max-lg:px-4 max-lg:py-2.5">
+      {columns.map(column => column.id !== "name" ? (
+        <td key={column.id} className={`hidden text-slate-600 lg:table-cell ${column.id === "location" ? "break-words" : "whitespace-nowrap"} ${cell} ${column.align === "right" ? "text-right" : ""}`}>
+          <Cell column={column.id} product={p} />
+        </td>
+      ) : (
+        <td key={column.id} className={`min-w-0 max-lg:flex-1 max-lg:border-b-0 ${cell}`}>
+          <button type="button" aria-label={`Ver detalle de ${p.productName}`} className="block rounded text-left font-semibold leading-snug text-slate-900">{p.productName}</button>
           <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
-            <span className="font-mono">{p.code}</span>
-            {!uncounted && p.countedDate && <span>Contado el {p.countedDate}</span>}
+            <span className="font-mono lg:hidden">{p.code}</span>
+            {showLane && <span className="lg:hidden"><LaneTag lane={lane} /></span>}
+            {!isUncounted(lane) && p.countedDate && <span className="lg:hidden">Contado el {p.countedDate}</span>}
             {p.countParts > 1 && <span>{p.countParts} partes sumadas</span>}
             {p.status === "verified" && <span className="inline-flex items-center gap-1 font-medium text-emerald-700"><CheckCircle2 className="h-3 w-3" />Verificado</span>}
           </span>
@@ -297,45 +321,28 @@ function ProductRow({ product: p, lane, onCount, onOpen }: {
           )}
           {/* Celular: los datos van en una línea bajo el nombre */}
           <span className="mt-1 flex flex-wrap gap-x-3 text-xs text-slate-600 lg:hidden">
-            {uncounted ? <>
+            {isUncounted(lane) ? <>
               <span>NOW <strong className="font-mono">{fmt(p.currentQuantity)}</strong> {p.unit}</span>
               {p.location && <span>{p.location}</span>}
-              <span className={old ? "font-medium text-amber-800" : ""}>{age === "Sin fecha" ? "Sin consumo registrado" : `Consumo: ${age.toLowerCase()}`}</span>
+              <span className={isOld(p) ? "font-medium text-amber-800" : ""}>{age === "Sin fecha" ? "Sin consumo registrado" : `Consumo: ${age.toLowerCase()}`}</span>
             </> : <>
+              <span>Sistema <span className="font-mono">{fmt(systemAtCount(p))}</span></span>
               <span>Físico <strong className="font-mono">{fmt(p.physicalCount)}</strong> {p.unit}</span>
               {p.difference !== null && Math.abs(p.difference) >= 0.01 && <strong className={`font-mono ${differenceColor(p.difference)}`}>{signed(p.difference)}</strong>}
+              {p.location && <span>{p.location}</span>}
             </>}
           </span>
-        </span>
-        {uncounted ? <>
-          <span className="hidden truncate text-sm text-slate-600 lg:block" title={p.location ?? undefined}>{p.location || <span className="text-slate-400">Sin ubicación</span>}</span>
-          <span className={`hidden text-sm lg:block ${old ? "font-medium text-amber-800" : "text-slate-600"}`} title={p.currentUltimoConsumo ?? undefined}>{age}</span>
-          <Quantity value={p.currentQuantity} unit={p.unit} />
-        </> : <>
-          <Quantity value={systemAtCount(p)} unit={p.unit} />
-          <Quantity value={p.physicalCount} unit={p.unit} strong />
-          <span className={`hidden text-right font-mono text-sm font-semibold tabular-nums lg:block ${differenceColor(p.difference)}`}>
-            {p.difference === null ? "—" : Math.abs(p.difference) < 0.01 ? "0" : signed(p.difference)}
-          </span>
-        </>}
-      </button>
-      <span className="flex shrink-0 justify-end lg:w-28">
+        </td>
+      ))}
+      <td className={`shrink-0 text-right max-lg:border-b-0 ${cell}`} onClick={event => event.stopPropagation()}>
         {lane === "balanced"
           ? <Button type="button" variant="ghost" size="sm" className="h-10 text-slate-500 lg:h-9" onClick={() => onOpen(p)}>Ver <ChevronRight className="ml-0.5 h-4 w-4" /></Button>
           : <Button type="button" size="sm" variant="outline" aria-label={`${lane === "pending" ? "Contar" : "Recontar"} ${p.productName}`}
             className={`h-10 lg:h-9 ${lane === "pending" ? "border-emerald-600 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" : ""}`} onClick={() => onCount(p)}>
-            <Target className="mr-1.5 hidden h-4 w-4 sm:block" />{lane === "pending" ? "Contar" : "Recontar"}
+            {lane === "pending" ? "Contar" : "Recontar"}
           </Button>}
-      </span>
-    </li>
-  );
-}
-
-function Quantity({ value, unit, strong = false }: { value: number | null; unit: string; strong?: boolean }) {
-  return (
-    <span className={`hidden text-right font-mono text-sm tabular-nums lg:block ${strong ? "font-semibold text-slate-900" : "text-slate-600"}`}>
-      {value === null ? <span className="text-slate-400">Sin saldo</span> : <>{fmt(value)} <span className="font-sans text-xs text-slate-400">{unit}</span></>}
-    </span>
+      </td>
+    </tr>
   );
 }
 

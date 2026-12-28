@@ -40,23 +40,83 @@ describe("Tablero del conteo cíclico", () => {
     expect(names()).toEqual(["2", "1"]);
     fireEvent.click(card(/^Por cuadrar/));
     expect(names()).toEqual(["5", "4"]);
-    expect(screen.queryByLabelText("Tiempo sin consumo")).toBeNull();
   });
 
-  it("agrupa por ubicación en orden de recorrido", () => {
+  it("ordena por cualquier columna con clic en el título: sube, baja y vuelve al sugerido", () => {
     show();
-    fireEvent.change(screen.getByLabelText("Ordenar por"), { target: { value: "location" } });
-    expect(screen.getAllByRole("heading").map(h => h.textContent)).toEqual(["A01-N2 1", "A01-N10 1"]);
+    const title = screen.getByRole("button", { name: "Ubicación" });
+    fireEvent.click(title);
+    expect(names()).toEqual(["2", "1"]); // N2 antes que N10
+    expect(screen.getByRole("columnheader", { name: /Ubicación/ })).toHaveAttribute("aria-sort", "ascending");
+    fireEvent.click(title);
+    expect(names()).toEqual(["1", "2"]);
+    fireEvent.click(title);
+    expect(names()).toEqual(["2", "1"]);
+    expect(screen.getByRole("columnheader", { name: /Ubicación/ })).toHaveAttribute("aria-sort", "none");
   });
 
-  it("busca, filtra por antigüedad y envía al PDF solo lo visible", () => {
-    show();
-    fireEvent.change(screen.getByLabelText("Tiempo sin consumo"), { target: { value: "12+" } });
-    fireEvent.click(screen.getByRole("button", { name: /Hoja PDF/ }));
-    expect(handlers.onExportPdf).toHaveBeenCalledWith([expect.objectContaining({ id: "1" })], "Más de 12 meses");
-    fireEvent.change(screen.getByLabelText("Buscar producto"), { target: { value: "nada" } });
+  it("ordena números con su signo y deja los vacíos al final en ambos sentidos", () => {
+    show(); fireEvent.click(card(/^Todos/));
+    const title = screen.getByRole("button", { name: "Diferencia" });
+    fireEvent.click(title);
+    expect(names()).toEqual(["4", "6", "3", "5", "2", "1"]);
+    fireEvent.click(title);
+    expect(names()).toEqual(["5", "6", "3", "4", "2", "1"]);
+  });
+
+  it("filtra marcando valores, muestra cuántos quedan y se puede quitar", () => {
+    show(); fireEvent.click(card(/^Todos/));
+    fireEvent.click(screen.getByRole("button", { name: "Filtrar Estado" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "(Seleccionar todo)" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Por cuadrar" }));
+    fireEvent.click(screen.getByRole("button", { name: "Listo" }));
+    expect(names()).toEqual(["5", "4"]);
+    expect(screen.getByRole("status")).toHaveTextContent("2 de 6 productos");
+    // Las opciones de otra columna salen de lo que ya está filtrado
+    fireEvent.click(screen.getByRole("button", { name: "Filtrar Diferencia" }));
+    expect(screen.queryByRole("checkbox", { name: "Sin diferencia" })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Sobra" }));
+    fireEvent.click(screen.getByRole("button", { name: "Listo" }));
+    expect(names()).toEqual(["4"]);
     fireEvent.click(screen.getByRole("button", { name: "Quitar filtros" }));
+    expect(names()).toHaveLength(6);
+  });
+
+  it("no deja la tabla vacía por desmarcar todo", () => {
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "Filtrar Ubicación" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "(Seleccionar todo)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Listo" }));
     expect(names()).toHaveLength(2);
+  });
+
+  it("filtra cantidades entre un mínimo y un máximo", () => {
+    show(); fireEvent.click(card(/^Todos/));
+    fireEvent.click(screen.getByRole("button", { name: "Filtrar Físico" }));
+    fireEvent.change(screen.getByLabelText("Desde"), { target: { value: "96" } });
+    fireEvent.change(screen.getByLabelText("Hasta"), { target: { value: "110" } });
+    fireEvent.click(screen.getByRole("button", { name: "Listo" }));
+    expect(names()).toEqual(["6", "3"]);
+  });
+
+  it("envía al PDF lo visible y en el mismo orden", () => {
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "Código" }));
+    fireEvent.click(screen.getByRole("button", { name: /Hoja PDF/ }));
+    expect(handlers.onExportPdf.mock.lastCall![0].map((p: CycleProduct) => p.id)).toEqual(["1", "2"]);
+    fireEvent.click(screen.getByRole("button", { name: "Filtrar Último consumo" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Sin fecha" }));
+    fireEvent.click(screen.getByRole("button", { name: "Listo" }));
+    fireEvent.click(screen.getByRole("button", { name: /Hoja PDF/ }));
+    expect(handlers.onExportPdf).toHaveBeenLastCalledWith([expect.objectContaining({ id: "1" })], "Último consumo: Más de 12 meses");
+  });
+
+  it("abre el detalle una sola vez y Contar no lo abre", () => {
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "Ver detalle de Producto 1" }));
+    expect(handlers.onOpen).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Contar Producto 1" }));
+    expect(handlers.onOpen).toHaveBeenCalledTimes(1);
   });
 
   it("muestra el saldo contra el que se contó, no el actual de NOW", () => {
@@ -67,9 +127,10 @@ describe("Tablero del conteo cíclico", () => {
   });
 
   it("recuerda la vista al volver de contar", () => {
-    show(); fireEvent.click(card(/^Todos/)); cleanup(); show();
-    expect(names()).toHaveLength(6);
-    expect(screen.getAllByRole("heading").map(h => h.textContent)).toEqual(["Por contar 2", "Recontar 1", "Por cuadrar 2", "Cuadrados 1"]);
+    show(); fireEvent.click(card(/^Todos/)); fireEvent.click(screen.getByRole("button", { name: "Código" })); cleanup(); show();
+    expect(names()).toEqual(["1", "2", "3", "4", "5", "6"]);
+    fireEvent.click(screen.getByRole("button", { name: "Volver al orden sugerido" }));
+    expect(names()).toEqual(["2", "1", "6", "5", "4", "3"]);
   });
 
   it("si ya no hay pendientes abre lo siguiente por resolver", () => {
