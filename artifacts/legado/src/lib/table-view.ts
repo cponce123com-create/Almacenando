@@ -9,6 +9,8 @@ export interface Column<T> {
   facet?: (row: T) => string;
   /** Orden de las etiquetas cuando no es el alfabético. */
   facetOrder?: string[];
+  /** Lista del filtro de mayor a menor: fechas recientes primero. */
+  facetDescending?: boolean;
   /** Filtra entre un mínimo y un máximo. */
   range?: boolean;
   /** Texto de ordenar ascendente y descendente. */
@@ -56,7 +58,7 @@ export function facetOptions<T>(rows: T[], column: Column<T>, selected: string[]
   for (const row of rows) { const label = column.facet!(row); counts.set(label, (counts.get(label) ?? 0) + 1); }
   const order = column.facetOrder;
   return [...counts].map(([label, count]) => ({ label, count }))
-    .sort((a, b) => order ? order.indexOf(a.label) - order.indexOf(b.label) : collator.compare(a.label, b.label));
+    .sort((a, b) => order ? order.indexOf(a.label) - order.indexOf(b.label) : collator.compare(a.label, b.label) * (column.facetDescending ? -1 : 1));
 }
 
 export function describeFilters<T>(columns: Column<T>[], filters: TableView["filters"]): string {

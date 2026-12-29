@@ -9,11 +9,11 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { getAuthHeaders, refreshAccessToken } from "@/hooks/use-auth";
 import { photoSrc } from "@/lib/photo";
-import { X, ImageOff, Box, PackageX, CheckCircle2, AlertTriangle, TrendingUp, TrendingDown, ClipboardList, Loader2, Camera } from "lucide-react";
+import { X, ImageOff, Box, CheckCircle2, AlertTriangle, ClipboardList, Loader2, Camera } from "lucide-react";
 
 // ── Shared types ──────────────────────────────────────────────────────────────
 
-export interface Product { id: string; code: string; name: string; unit: string; warehouse: string; type?: string | null; }
+export interface Product { id: string; code: string; name: string; unit: string; warehouse: string; type?: string | null; category?: string | null; }
 export interface InventoryBox {
   id: string; inventoryRecordId: string; boxNumber: number;
   weight: string | null; tare?: string | null; lot: string | null; photoUrl: string | null; createdAt: string;
@@ -81,6 +81,14 @@ export const COLORANT_TARE = 1.8;
 export function isColorantCode(code: string): boolean {
   const prefix = Number(code.replace(/[^0-9]/g, "").slice(0, 4));
   return prefix >= 200 && prefix <= 299;
+}
+
+/** Colorante o auxiliar. Misma regla que `lib/product-category.ts` del servidor: el maestro manda sobre el código. */
+export function productCategory(product: Pick<Product, "code" | "category">): "Colorante" | "Auxiliar" {
+  const registered = product.category ?? "";
+  if (/colorante/i.test(registered)) return "Colorante";
+  if (/auxiliar/i.test(registered)) return "Auxiliar";
+  return isColorantCode(product.code) ? "Colorante" : "Auxiliar";
 }
 
 /** Toda caja empieza sin tara. */
@@ -394,90 +402,29 @@ export function PhotoViewer({ url, onClose }: { url: string; onClose: () => void
 
 // ── CoverageStats ─────────────────────────────────────────────────────────────
 
+/** Resumen en una sola franja: deja a la vista lo último que se contó. */
 export function CoverageStats({ stats, isLoading, warehouse }: {
   stats: InventoryStats | undefined; isLoading: boolean; warehouse: string;
 }) {
-  if (isLoading) {
-    return (
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        {[1, 2, 3].map(i => (
-          <div key={i} className="bg-white rounded-xl border border-slate-100 p-4 animate-pulse">
-            <div className="h-3 bg-slate-100 rounded w-2/3 mb-3" />
-            <div className="h-8 bg-slate-100 rounded w-1/3" />
-          </div>
-        ))}
-      </div>
-    );
-  }
+  if (isLoading) return <div className="h-20 animate-pulse rounded-xl border border-slate-200 bg-white" />;
   if (!stats) return null;
-
-  const pctCovered = stats.totalProducts > 0
-    ? Math.round(((stats.totalProducts - stats.withoutRecords) / stats.totalProducts) * 100)
-    : 0;
-
-  const cards = [
-    {
-      label: "Sin inventario registrado",
-      sublabel: `${stats.totalProducts} productos en ${warehouse} · ${pctCovered}% cubiertos`,
-      value: stats.withoutRecords,
-      icon: <PackageX className="w-5 h-5 text-slate-400" />,
-      bg: stats.withoutRecords === 0 ? "bg-emerald-50 border-emerald-100" : "bg-amber-50 border-amber-100",
-      valueColor: stats.withoutRecords === 0 ? "text-emerald-700" : "text-amber-600",
-      badge: stats.withoutRecords === 0
-        ? <span className="text-xs font-medium text-emerald-600 bg-emerald-100 rounded-full px-2 py-0.5">✓ Todos cubiertos</span>
-        : <span className="text-xs font-medium text-amber-600 bg-amber-100 rounded-full px-2 py-0.5">Pendientes</span>,
-    },
-    {
-      label: "Conteo exacto",
-      sublabel: "Físico coincide con sistema",
-      value: stats.exact,
-      icon: <CheckCircle2 className="w-5 h-5 text-emerald-500" />,
-      bg: "bg-white border-slate-100",
-      valueColor: "text-emerald-600",
-      badge: null,
-    },
-    {
-      label: "Con diferencia",
-      sublabel: stats.withDifference > 0
-        ? `${stats.surplus} sobrante${stats.surplus !== 1 ? "s" : ""} · ${stats.shortage} faltante${stats.shortage !== 1 ? "s" : ""}`
-        : "Sin diferencias detectadas",
-      value: stats.withDifference,
-      icon: <AlertTriangle className="w-5 h-5 text-red-400" />,
-      bg: stats.withDifference > 0 ? "bg-red-50 border-red-100" : "bg-white border-slate-100",
-      valueColor: stats.withDifference > 0 ? "text-red-600" : "text-slate-400",
-      badge: stats.withDifference > 0 ? (
-        <span className="flex gap-2 text-xs">
-          {stats.surplus > 0 && (
-            <span className="font-medium text-blue-600 bg-blue-100 rounded-full px-2 py-0.5 flex items-center gap-1">
-              <TrendingUp className="w-3 h-3" /> +{stats.surplus}
-            </span>
-          )}
-          {stats.shortage > 0 && (
-            <span className="font-medium text-red-600 bg-red-100 rounded-full px-2 py-0.5 flex items-center gap-1">
-              <TrendingDown className="w-3 h-3" /> -{stats.shortage}
-            </span>
-          )}
-        </span>
-      ) : null,
-    },
+  const items = [
+    { label: "Nunca contados", value: stats.withoutRecords, note: `de ${stats.totalProducts} en ${warehouse}`, color: "text-slate-900" },
+    { label: "Exactos", value: stats.exact, note: "igual al sistema", color: "text-emerald-700" },
+    { label: "Con diferencia", value: stats.withDifference, note: stats.withDifference > 0 ? `${stats.surplus} sobran, ${stats.shortage} faltan` : "ninguno", color: stats.withDifference > 0 ? "text-rose-700" : "text-slate-900" },
   ];
-
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-      {cards.map(card => (
-        <div key={card.label} className={`rounded-xl border p-4 ${card.bg}`}>
-          <div className="flex items-start justify-between mb-2">
-            <div className="flex items-center gap-2">
-              {card.icon}
-              <p className="text-xs font-semibold text-slate-600">{card.label}</p>
-            </div>
-            {card.badge}
-          </div>
-          <p className={`text-3xl font-bold ${card.valueColor}`}>{card.value}</p>
-          <p className="text-xs text-slate-400 mt-1">{card.sublabel}</p>
+    <dl aria-label={`Estado del almacén ${warehouse}`} className="grid grid-cols-3 divide-x divide-slate-200 rounded-xl border border-slate-200 bg-white">
+      {items.map(item => (
+        <div key={item.label} className="min-w-0 px-3 py-2.5 sm:px-4">
+          <dt className="text-xs text-slate-600">{item.label}</dt>
+          <dd className="flex flex-wrap items-baseline gap-x-2">
+            <span className={`text-xl font-bold tabular-nums ${item.color}`}>{item.value}</span>
+            <span className="text-xs text-slate-500">{item.note}</span>
+          </dd>
         </div>
       ))}
-    </div>
+    </dl>
   );
 }
 

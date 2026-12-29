@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { facetOptions, isActive, normalize, type Column, type ColumnFilter, type SortState } from "@/lib/table-view";
+import { facetOptions, filterRows, isActive, normalize, type Column, type ColumnFilter, type SortState, type TableView } from "@/lib/table-view";
 
 interface Props<T> {
   column: Column<T>;
@@ -20,7 +20,35 @@ interface Props<T> {
   onFilter: (filter: ColumnFilter | undefined) => void;
 }
 
-export function ColumnHeader<T>({ column, rows, sort, filter, onSort, onFilter }: Props<T>) {
+/** Fila de títulos completa. `scope` distingue tablas que comparten el mismo lugar en pantalla. */
+export function ColumnHeaders<T>({ scope, columns, rows, table, onChange, children }: {
+  scope: string; columns: Column<T>[];
+  /** Filas antes de aplicar los filtros de columna. */
+  rows: T[];
+  table: TableView; onChange: (change: (current: TableView) => TableView) => void;
+  /** Títulos adicionales, sin orden ni filtro. */
+  children?: React.ReactNode;
+}) {
+  return (
+    <thead className="max-lg:block">
+      <tr className="max-lg:flex max-lg:gap-2 max-lg:overflow-x-auto max-lg:border-b max-lg:border-slate-200 max-lg:p-3">
+        {columns.map(column => (
+          <ColumnHeader key={`${scope}-${column.id}`} column={column} rows={filterRows(rows, columns, table.filters, column.id)}
+            sort={table.sort} filter={table.filters[column.id]}
+            onSort={sort => onChange(current => ({ ...current, sort }))}
+            onFilter={filter => onChange(current => {
+              const filters = { ...current.filters };
+              if (filter) filters[column.id] = filter; else delete filters[column.id];
+              return { ...current, filters };
+            })} />
+        ))}
+        {children}
+      </tr>
+    </thead>
+  );
+}
+
+function ColumnHeader<T>({ column, rows, sort, filter, onSort, onFilter }: Props<T>) {
   const [open, setOpen] = useState(false);
   const dir = sort?.id === column.id ? sort.dir : null;
   const filtered = isActive(filter);

@@ -496,21 +496,22 @@ router.get("/:id/progress", requireAuth, asyncHandler(async (req, res) => {
     });
   }
 
-  // Cuántos pesajes vigentes suman el conteo de cada producto.
+  // Cuántos pesajes vigentes suman el conteo de cada producto, y cuándo fue el último.
   const partRows = await db.execute(sql`
-    SELECT product_id, COUNT(*)::int AS parts
+    SELECT product_id, COUNT(*)::int AS parts, (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::float8 AS counted_at
     FROM inventory_records
     WHERE cycle_id = ${cycle.id} AND superseded_at IS NULL AND physical_count IS NOT NULL
     GROUP BY product_id
   `);
-  const partsByProduct = new Map((partRows.rows as { product_id: string; parts: number }[]).map(row => [row.product_id, row.parts]));
+  const partsByProduct = new Map((partRows.rows as { product_id: string; parts: number; counted_at: number }[]).map(row => [row.product_id, row]));
 
   res.json({
     cycle,
     stats,
     products: results.map(r => ({
       ...r.cp,
-      countParts: partsByProduct.get(r.product.id) ?? 0,
+      countParts: partsByProduct.get(r.product.id)?.parts ?? 0,
+      countedAt: partsByProduct.has(r.product.id) ? new Date(partsByProduct.get(r.product.id)!.counted_at).toISOString() : null,
       code: r.product.code,
       productName: r.product.name,
       unit: r.product.unit,
