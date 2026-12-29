@@ -24,10 +24,12 @@ const emptyContext = { cycle: { id: "c", name: "Dic", totalProducts: 2, countedP
 const noParts = { cycle: { id: "c", name: "Dic" }, parts: [], total: 0, systemBalance: 1000, balanceDate: "2026-12-01", needsRecount: false };
 
 let sent: FormData[];
-function renderPage({ records = [] as unknown[], productCount = noParts as unknown, context = emptyContext as unknown, onSave = (): Response => json({ id: "n", physicalCount: 210 }) } = {}) {
+function renderPage({ records = [] as unknown[], cycleProducts = null as unknown[] | null, productCount = noParts as unknown, context = emptyContext as unknown, onSave = (): Response => json({ id: "n", physicalCount: 210 }) } = {}) {
   sent = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST" || init?.method === "PUT") { sent.push(init.body as FormData); return onSave(); }
+    if (url.includes("/api/inventory-cycles/active")) return json(cycleProducts ? { id: "c" } : null);
+    if (url.includes("/progress")) return json({ products: cycleProducts });
     if (url.includes("product-count")) return json(productCount);
     if (url.includes("count-context")) return json(context);
     if (url.includes("/api/locations")) return json({ data: locations, total: 3 });
@@ -56,7 +58,7 @@ describe("Toma de Inventario", () => {
     fireEvent.click(await screen.findByLabelText(/Editar conteo de/));
     expect(await screen.findByLabelText("Conteo físico manual")).toHaveValue(50);
     // Editar no deja un borrador que luego reaparezca como registro nuevo.
-    expect(sessionStorage).toHaveLength(0);
+    expect(sessionStorage.getItem("inventory_draft")).toBeNull();
   });
 
   it("no permite guardar sin peso; cero exige marcar Sin stock", async () => {
@@ -91,7 +93,7 @@ describe("Toma de Inventario", () => {
     expect(JSON.parse(sessionStorage.getItem("inventory_draft")!).requestId).toBe(before.requestId);
     fireEvent.click(screen.getByRole("button", { name: "Cancelar" }));
     fireEvent.click(await screen.findByRole("button", { name: "Descartar" }));
-    await waitFor(() => expect(sessionStorage).toHaveLength(0));
+    await waitFor(() => expect(sessionStorage.getItem("inventory_draft")).toBeNull());
   });
 
   it("suma a lo ya contado y permite recontar desde cero", async () => {
@@ -214,5 +216,56 @@ describe("Toma de Inventario", () => {
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent.map(fd => [fd.get("productId"), fd.get("locationId")])).toEqual([["p1", "n2"], ["p2", "n2"]]);
     expect(sent[0]!.get("clientRequestId")).not.toBe(sent[1]!.get("clientRequestId"));
+  });
+
+  describe("registro de conteos", () => {
+    const at = (id: string, productId: string, createdAt: string, physicalCount: number, extra = {}) => ({
+      ...record, id, productId, createdAt, recordDate: createdAt.slice(0, 10), physicalCount,
+      countGroup: { total: physicalCount, parts: 1, systemBalance: 1000, difference: physicalCount - 1000 }, ...extra,
+    });
+    // Llegan desordenados: el último guardado es el colorante "b".
+    const log = [at("a", "p1", "2026-12-28T15:00:00Z", 700), at("b", "p2", "2026-12-29T15:00:00Z", 300), at("c", "p1", "2026-12-27T15:00:00Z", 900)];
+    const weights = () => screen.getAllByRole("button", { name: /^Editar conteo de/ }).map(b => b.getAttribute("aria-label")!.replace(/Editar conteo de (.*) del .*-(\d+)$/, "$1 $2"));
+
+    it("lo último contado sale arriba y cada columna se ordena", async () => {
+      renderPage({ records: log });
+      await screen.findByLabelText(/Editar conteo de Rojo/);
+      expect(weights()).toEqual(["Rojo 29", "Soda 28", "Soda 27"]);
+      fireEvent.click(screen.getByRole("button", { name: "Físico" }));
+      expect(weights()).toEqual(["Rojo 29", "Soda 28", "Soda 27"]); // 300, 700, 900
+      fireEvent.click(screen.getByRole("button", { name: "Físico" }));
+      expect(weights()).toEqual(["Soda 27", "Soda 28", "Rojo 29"]);
+      fireEvent.click(screen.getByRole("button", { name: "Volver a lo último arriba" }));
+      expect(weights()[0]).toBe("Rojo 29");
+    });
+
+    it("separa colorantes de auxiliares y busca", async () => {
+      renderPage({ records: log });
+      await screen.findByLabelText(/Editar conteo de Rojo/);
+      fireEvent.click(screen.getByRole("button", { name: "Filtrar Categoría" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Auxiliar" }));
+      fireEvent.click(screen.getByRole("button", { name: "Listo" }));
+      expect(weights()).toEqual(["Rojo 29"]);
+      expect(screen.getByRole("status")).toHaveTextContent("1 de 3 registros");
+      fireEvent.click(screen.getByRole("button", { name: "Quitar filtros" }));
+      fireEvent.change(screen.getByLabelText("Buscar en el registro"), { target: { value: "soda" } });
+      expect(weights()).toHaveLength(2);
+    });
+
+    it("con un ciclo abierto muestra los pendientes y permite contarlos", async () => {
+      const cycleProduct = { id: "x", productId: "p1", status: "pending", difference: null, physicalCount: null, countedAt: null, countedDate: null, countParts: 0, priority: 1, code: "0500-0001", productName: "Soda", unit: "KG", category: "Auxiliar", currentQuantity: 1000, currentUltimoConsumo: null };
+      renderPage({ records: log, cycleProducts: [cycleProduct, { ...cycleProduct, id: "y", productId: "p2", status: "counted", difference: 0, physicalCount: 1000, productName: "Rojo" }] });
+      fireEvent.click(await screen.findByRole("button", { name: /Pendientes\s*1 por contar/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "Contar Soda" }));
+      expect(await saveButton()).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Contar Rojo" })).toBeNull();
+    });
+
+    it("quien solo consulta no puede contar, editar ni borrar", async () => {
+      user.role = "readonly";
+      renderPage({ records: log });
+      expect(await screen.findAllByText("Soda")).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: /Editar conteo|Eliminar registro/ })).toBeNull();
+    });
   });
 });

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-29 — Registro de Conteos: lo último arriba
+
+- El registro abre con lo último que se contó arriba, con día y hora. Todas las columnas se ordenan y filtran.
+- Selector Contados / Pendientes cuando hay un ciclo abierto. Los pendientes se cuentan desde ahí.
+- Columna Categoría en el registro. Los resúmenes pasan a una sola franja; se quitan "Total registros" y "Con cajas".
+- Conteo Cíclico muestra el último producto contado y ordena los contados por hora.
+- Aviso cuando el saldo de NOW cambia después del conteo sin que haya consumo.
+
 ## 2026-12-29 — Excel del ciclo con el saldo actual
 
 - En el ciclo abierto, "Saldo Inicial" se reemplaza por "Saldo NOW": el último saldo cargado, igual que en pantalla. "Últ. Consumo" también sale del último saldo.

@@ -291,6 +291,19 @@ describe("ciclo", () => {
     expect(closed).not.toHaveProperty("Saldo NOW");
   });
 
+  it("el registro devuelve primero lo último guardado y el avance dice cuándo se contó", async () => {
+    await count("p2", [{ weight: "10" }]);
+    await count("p1", [{ weight: "20" }]);
+    await rows("update inventory_records set created_at = '2026-12-28T10:00:00' where product_id = 'p2'");
+    await rows("update inventory_records set created_at = '2026-12-28T15:30:00' where product_id = 'p1'");
+    const { data } = (await request(app).get("/inventory?warehouse=Q1").set(as("admin"))).body;
+    expect(data.map((r: any) => r.productId)).toEqual(["p1", "p2", "p4"]);
+    const { products } = (await request(app).get(`/inventory-cycles/${cycleId}/progress`).set(as("admin"))).body;
+    const countedAt = Object.fromEntries(products.map((p: any) => [p.productId, p.countedAt]));
+    // El mismo instante en las dos pantallas.
+    expect(countedAt).toMatchObject({ p1: data[0].createdAt, p2: "2026-12-28T10:00:00.000Z", p3: null });
+  });
+
   it("el avance distingue colorantes de auxiliares", async () => {
     await rows("update products set category='Colorante' where id='p2'");
     const { products } = (await request(app).get(`/inventory-cycles/${cycleId}/progress`).set(as("admin"))).body;

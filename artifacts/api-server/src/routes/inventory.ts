@@ -289,7 +289,7 @@ router.get("/", requireAuth, asyncHandler(async (req, res) => {
       .from(inventoryRecordsTable)
       .innerJoin(productsTable, eq(inventoryRecordsTable.productId, productsTable.id))
       .where(condition)
-      .orderBy(asc(productsTable.code), desc(inventoryRecordsTable.recordDate))
+      .orderBy(desc(inventoryRecordsTable.createdAt), desc(inventoryRecordsTable.id))
       .limit(limit)
       .offset(offset),
   ]);

@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect } from 'react';
+import { useCallback, useState, useMemo, useRef, useEffect } from 'react';
 import { flushSync } from 'react-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { AppLayout } from '@/components/layout/AppLayout';
@@ -13,8 +13,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { ClipboardList, Plus, Trash2, Loader2, AlertCircle, TrendingUp, TrendingDown, Minus, Camera, Eye, Box, X, MapPin, Upload, Download, FileSpreadsheet, Search, Pencil, ScanLine, Copy, ChevronDown, CheckCircle2 } from 'lucide-react';
+import { ClipboardList, Plus, Trash2, Loader2, AlertCircle, Camera, Box, MapPin, Upload, Download, FileSpreadsheet, ScanLine, Copy, ChevronDown, CheckCircle2 } from 'lucide-react';
 
 import {
   WAREHOUSES, NUM_BOXES, EMPTY_PRODUCTS, EMPTY_BALANCES, today, emptyBoxes, newBox, newRequestId, sinMovimiento, apiJson, apiForm,
@@ -22,6 +21,7 @@ import {
   BarcodeScanner, PhotoViewer, CoverageStats, BoxesDialog, ConteoPrevio,
   type CountMode, type ProductCount, type Product, type InventoryRecord, type InventoryStats, type BalanceRecord, type BoxEntry,
 } from './inventory-partials';
+import { InventoryLog } from './inventory-log';
 import { LocationPicker, ProductPicker, type CountContext } from './inventory-pickers';
 
 const MAX_BOXES = 50;
@@ -88,22 +88,8 @@ export default function TomaDeInventarioPage() {
   const [manualPhysicalCount, setManualPhysicalCount] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<InventoryRecord | null>(null);
   const [viewBoxesRecord, setViewBoxesRecord] = useState<InventoryRecord | null>(null);
-  const [filterProduct, setFilterProduct] = useState("all");
-  // Start with the complete history visible. Users can opt into the current
-  // round/today filter when they need a smaller working set.
-  const [showCurrentRoundOnly, setShowCurrentRoundOnly] = useState(false);
   const [viewPhoto, setViewPhoto] = useState<string | null>(null);
   const [showScanner, setShowScanner] = useState(false);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
-  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Debounce de 300ms para la búsqueda (evita lag en móvil)
-  useEffect(() => {
-    if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
-    searchDebounceRef.current = setTimeout(() => setDebouncedSearch(searchTerm), 300);
-    return () => { if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current); };
-  }, [searchTerm]);
 
   // Form state
   const [form, setForm] = useState<CountForm>(emptyForm);
@@ -432,29 +418,11 @@ export default function TomaDeInventarioPage() {
   const productMap = useMemo(() => Object.fromEntries(products.map(p => [p.id, p])), [products]);
   const productUnit = productMap[form.productId]?.unit ?? "";
   const isColorant = isColorantCode(productMap[form.productId]?.code ?? "");
-  const filtered = useMemo(() => {
-    let list = filterProduct === "all" ? records : records.filter(r => r.productId === filterProduct);
-    if (showCurrentRoundOnly) {
-      if (activeRound) {
-        list = list.filter(r => r.roundId === activeRound.id);
-      } else {
-        // Sin ronda activa: mostrar solo registros de hoy
-        list = list.filter(r => r.recordDate === today());
-      }
-    }
-    if (debouncedSearch.trim()) {
-      const q = debouncedSearch.toLowerCase().trim();
-      list = list.filter(r => {
-        const p = productMap[r.productId];
-        if (!p) return false;
-        return p.code.toLowerCase().includes(q) || p.name.toLowerCase().includes(q);
-      });
-    }
-    return list;
-  }, [records, filterProduct, debouncedSearch, productMap, showCurrentRoundOnly, activeRound]);
-
-  // La diferencia es la del producto completo, no la de una sola parte.
-  const getDiff = (r: InventoryRecord) => r.countGroup?.difference ?? null;
+  const lastConsumptionOf = useCallback((product: Product) =>
+    balanceByCode[`${product.warehouse}::${product.type ?? ""}::${product.code}`]?.ultimoConsumo ?? null, [balanceByCode]);
+  const currentOnly = useMemo(() => activeRound
+    ? { label: `Solo ronda actual #${activeRound.roundNumber}`, matches: (r: InventoryRecord) => r.roundId === activeRound.id }
+    : { label: "Solo lo de hoy", matches: (r: InventoryRecord) => r.recordDate === today() }, [activeRound]);
 
   // ── Borrador: sobrevive a un refresco accidental ──────────────────────────
   // Solo para registros nuevos. Las fotos no se pueden guardar en el borrador.
@@ -618,11 +586,10 @@ export default function TomaDeInventarioPage() {
 
   const canSubmit = !hasInvalidTare && Boolean(form.productId) && (hasMeasuredBoxes || isZeroCount);
   const canEditSubmit = !hasInvalidTare && Boolean(form.productId) && (hasMeasuredBoxes || manualPhysicalCount.trim() !== "");
-  const canEditRecord = (r: InventoryRecord) => Boolean(canWrite) && !r.supersededAt;
 
   return (
     <AppLayout>
-      <div className="space-y-6">
+      <div className="space-y-4">
 
         {/* Header */}
         <div className="flex items-center justify-between flex-wrap gap-3">
@@ -635,8 +602,8 @@ export default function TomaDeInventarioPage() {
               <p className="text-slate-500 text-sm">Registro de existencias por producto y lote</p>
             </div>
           </div>
-          <div className="flex items-center gap-3 flex-wrap sm:flex-nowrap">
-            <Select value={selectedWarehouse} onValueChange={v => { setSelectedWarehouse(v); setFilterProduct("all"); }}>
+          <div className="flex items-center gap-3 max-sm:w-full">
+            <Select value={selectedWarehouse} onValueChange={setSelectedWarehouse}>
               <SelectTrigger className="w-28">
                 <SelectValue />
               </SelectTrigger>
@@ -656,7 +623,7 @@ export default function TomaDeInventarioPage() {
                     <input ref={importFileRef} type="file" accept=".xlsx,.xls" className="sr-only" onChange={handleImportFile} disabled={importing} />
                   </label>
                 </div>
-                <Button onClick={() => setShowForm(true)} className="gap-2 bg-emerald-600 hover:bg-emerald-700 w-full sm:w-auto px-6 py-2.5 sm:py-1.5 text-sm sm:text-sm">
+                <Button onClick={() => setShowForm(true)} className="gap-2 bg-emerald-600 hover:bg-emerald-700 max-sm:flex-1 px-6 py-2.5 sm:py-1.5 text-sm sm:text-sm">
                   <Plus className="w-5 h-5 sm:w-4 sm:h-4" /> Nuevo Registro
                 </Button>
               </>
@@ -664,258 +631,12 @@ export default function TomaDeInventarioPage() {
           </div>
         </div>
 
-        {/* Stats por almacén */}
-        <div>
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2 ml-1">
-            Estado del almacén {selectedWarehouse}
-          </p>
-          <CoverageStats stats={stats} isLoading={statsLoading} warehouse={selectedWarehouse} />
-        </div>
+        <CoverageStats stats={stats} isLoading={statsLoading} warehouse={selectedWarehouse} />
 
-        {/* Resumen de registros */}
-        <div>
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2 ml-1">
-            Registros del almacén {selectedWarehouse}
-          </p>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {[
-              { label: "Total Registros", val: records.length, color: "text-slate-900" },
-              { label: "Con Diferencia", val: records.filter(r => { const d = getDiff(r); return d !== null && Math.abs(d) >= 0.01; }).length, color: "text-amber-600" },
-              { label: "Sin Diferencia", val: records.filter(r => { const d = getDiff(r); return d !== null && Math.abs(d) < 0.01; }).length, color: "text-emerald-600" },
-              { label: "Con Cajas", val: records.filter(r => (r.boxes?.length ?? 0) > 0).length, color: "text-violet-600" },
-            ].map(s => (
-              <div key={s.label} className="bg-white rounded-xl border border-slate-100 p-3 sm:p-4">
-                <p className="text-xs text-slate-500 mb-1">{s.label}</p>
-                <p className={`text-2xl font-bold ${s.color}`}>{s.val}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Filtro por producto */}
-        <div className="bg-white rounded-xl border border-slate-100 p-4">
-          <Select value={filterProduct} onValueChange={setFilterProduct}>
-            <SelectTrigger className="w-full sm:w-72">
-              <SelectValue placeholder="Filtrar por producto" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">Todos los productos</SelectItem>
-              {products.map(p => <SelectItem key={p.id} value={p.id}>{p.code} — {p.name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        </div>
-
-              <div className="flex flex-wrap items-center gap-3 mt-2 sm:mt-0">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setShowCurrentRoundOnly(false);
-                    setFilterProduct("all");
-                    setSearchTerm("");
-                    setDebouncedSearch("");
-                  }}
-                >
-                  Ver historial completo
-                </Button>
-                <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={showCurrentRoundOnly}
-                    onChange={e => setShowCurrentRoundOnly(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                  />
-                  <span className="text-xs text-slate-600 font-medium">
-                    {activeRound ? `Solo ronda actual #${activeRound.roundNumber}` : "Solo inventario de hoy"}
-                  </span>
-                </label>
-              </div>
-
-        {/* Buscador inteligente */}
-        <div className="bg-white rounded-xl border border-slate-100 p-4">
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-            <Input
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              placeholder="Buscar producto por código o nombre…"
-              className="pl-9"
-            />
-            {searchTerm && (
-              <button
-                onClick={() => { setSearchTerm(""); setDebouncedSearch(""); }}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-          {debouncedSearch && (
-            <p className="text-xs text-slate-400 mt-2">
-              {filtered.length} resultado{filtered.length !== 1 ? "s" : ""} para "{debouncedSearch}"
-            </p>
-          )}
-        </div>
-
-        {/* Tabla */}
-        <div className="bg-white rounded-xl border border-slate-100 overflow-hidden">
-          {canWrite && <p className="flex items-center gap-1.5 border-b border-slate-100 bg-emerald-50/60 px-4 py-2 text-xs text-emerald-800"><Pencil className="h-3.5 w-3.5" />Haz clic en cualquier fila para editar los datos del conteo.</p>}
-          {isLoading ? (
-            <div className="flex items-center justify-center py-16 gap-3 text-slate-500">
-              <Loader2 className="w-5 h-5 animate-spin" /> Cargando registros...
-            </div>
-          ) : isError ? (
-            <div className="flex flex-col items-center justify-center py-16 gap-3 text-slate-500">
-              <AlertCircle className="w-8 h-8 text-red-400" />
-              <p className="text-sm">No se pudo cargar el inventario</p>
-            </div>
-          ) : filtered.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-16 gap-3 text-slate-400">
-              <ClipboardList className="w-10 h-10" />
-              <p className="text-sm font-medium">No hay registros de inventario en {selectedWarehouse}</p>
-              {canWrite && (
-                <Button variant="outline" size="sm" onClick={() => setShowForm(true)} className="gap-2 mt-1">
-                  <Plus className="w-4 h-4" /> Crear primer registro
-                </Button>
-              )}
-            </div>
-          ) : (
-            <div className="min-w-0">
-              <Table className="min-w-[1280px] table-fixed">
-                <colgroup>
-                  <col className="w-[95px]" />
-                  <col className="w-[215px]" />
-                  <col className="w-[95px]" />
-                  <col className="w-[95px]" />
-                  <col className="w-[100px]" />
-                  <col className="w-[60px]" />
-                  <col className="w-[180px]" />
-                  <col className="w-[105px]" />
-                  <col className="w-[110px]" />
-                  <col className="w-[180px]" />
-                  {canDelete && <col className="w-11" />}
-                </colgroup>
-                <TableHeader>
-                  <TableRow className="bg-slate-50">
-                    <TableHead className="font-semibold text-slate-600">Fecha</TableHead>
-                    <TableHead className="font-semibold text-slate-600">Producto</TableHead>
-                    <TableHead className="font-semibold text-slate-600 text-right">Saldo Sistema</TableHead>
-                    <TableHead className="font-semibold text-slate-600 text-right">Total Físico</TableHead>
-                    <TableHead className="font-semibold text-slate-600 text-center">Diferencia</TableHead>
-                    <TableHead className="font-semibold text-slate-600 text-center">Cajas</TableHead>
-                    <TableHead className="font-semibold text-slate-600">Ubicación</TableHead>
-                    <TableHead className="font-semibold text-slate-600 whitespace-nowrap">Últ. Consumo</TableHead>
-                    <TableHead className="font-semibold text-slate-600 whitespace-nowrap">Sin movimiento</TableHead>
-                    <TableHead className="font-semibold text-slate-600">Observaciones</TableHead>
-                    {canDelete && <TableHead className="w-12" />}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {filtered.map(r => {
-                    const d = getDiff(r);
-                    const product = productMap[r.productId];
-                    const parts = r.countGroup?.parts ?? 0;
-                    const editable = canEditRecord(r);
-                    const boxCount = (r.boxes ?? []).filter(b => b.weight || b.lot || b.photoUrl).length;
-                    return (
-                      <TableRow
-                        key={r.id}
-                        onClick={() => editable && openEditRecord(r)}
-                        onKeyDown={event => { if (editable && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openEditRecord(r); } }}
-                        tabIndex={editable ? 0 : undefined}
-                        aria-label={editable ? `Editar conteo de ${product?.name ?? r.productId} del ${r.recordDate}` : undefined}
-                        className={`${r.supersededAt ? "opacity-60" : ""} ${editable ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600" : ""} hover:bg-slate-50/70`}
-                      >
-                        <TableCell className="text-sm text-slate-700 font-medium whitespace-nowrap">{r.recordDate}</TableCell>
-                        <TableCell className="overflow-hidden">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-medium text-slate-900" title={product?.name ?? r.productId}>{product?.name ?? r.productId}</p>
-                            <p className="text-xs text-slate-400">{product?.code} · {product?.unit}</p>
-                            {r.supersededAt && <span className="text-[11px] font-medium text-slate-500">Reemplazado por un reconteo</span>}
-                            {parts > 1 && <span className="text-[11px] font-medium text-violet-700">1 de {parts} partes · total {r.countGroup!.total.toFixed(2)}</span>}
-                          </div>
-                        </TableCell>
-                        <TableCell className="whitespace-nowrap text-right font-mono text-sm text-slate-500">
-                          {Number(r.previousBalance).toFixed(2)}
-                        </TableCell>
-                        <TableCell className="whitespace-nowrap text-right font-mono text-sm font-bold text-slate-900">
-                          {r.physicalCount != null
-                            ? Number(r.physicalCount).toFixed(2)
-                            : <span className="text-slate-300">—</span>}
-                        </TableCell>
-                        <TableCell className="text-center">
-                          {d === null ? (
-                            <span className="text-slate-300 text-xs">—</span>
-                          ) : Math.abs(d) < 0.01 ? (
-                            <span className="flex items-center justify-center gap-1 text-emerald-600 text-xs font-semibold bg-emerald-50 rounded-full px-2 py-0.5">
-                              <Minus className="w-3 h-3" /> Exacto
-                            </span>
-                          ) : d > 0 ? (
-                            <span className="flex items-center justify-center gap-1 text-blue-600 text-xs font-semibold bg-blue-50 rounded-full px-2 py-0.5">
-                              <TrendingUp className="w-3 h-3" />+{d.toFixed(2)}
-                            </span>
-                          ) : (
-                            <span className="flex items-center justify-center gap-1 text-red-500 text-xs font-semibold bg-red-50 rounded-full px-2 py-0.5">
-                              <TrendingDown className="w-3 h-3" />{d.toFixed(2)}
-                            </span>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-center">
-                          {boxCount > 0 ? (
-                            <button
-                              onClick={event => { event.stopPropagation(); setViewBoxesRecord(r); }}
-                              className="inline-flex items-center gap-1 text-emerald-600 hover:text-emerald-800 text-xs font-medium bg-emerald-50 hover:bg-emerald-100 rounded-full px-2 py-0.5 transition-colors">
-                              <Box className="w-3 h-3" /> {boxCount}
-                            </button>
-                          ) : (
-                            <span className="text-slate-300 text-xs">—</span>
-                          )}
-                        </TableCell>
-                        <TableCell className="overflow-hidden text-sm">
-                          {r.location
-                            ? <span title={r.location} className="flex min-w-0 max-w-full items-center gap-1 rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700">
-                                <MapPin className="h-3 w-3 flex-shrink-0 text-slate-400" />
-                                <span className="min-w-0 truncate">{r.location}</span>
-                              </span>
-                            : <span className="text-slate-300 text-xs">—</span>
-                          }
-                        </TableCell>
-                        <TableCell className="overflow-hidden text-sm whitespace-nowrap">
-                          {(() => {
-                            const uc = product ? balanceByCode[`${product.warehouse}::${product.type ?? ""}::${product.code}`]?.ultimoConsumo : null;
-                            return uc
-                              ? <span className="font-medium text-slate-700">{uc}</span>
-                              : <span className="text-slate-300">—</span>;
-                          })()}
-                        </TableCell>
-                        <TableCell className="text-center whitespace-nowrap">
-                          {(() => {
-                            const uc = product ? balanceByCode[`${product.warehouse}::${product.type ?? ""}::${product.code}`]?.ultimoConsumo : null;
-                            const sm = sinMovimiento(uc);
-                            return <span className={`text-xs font-semibold ${sm.color}`}>{sm.label}</span>;
-                          })()}
-                        </TableCell>
-                        <TableCell className="max-w-[190px] overflow-hidden text-ellipsis whitespace-nowrap text-sm text-slate-500" title={r.notes ?? undefined}>
-                          {r.notes || <span className="text-slate-300">—</span>}
-                        </TableCell>
-                        {canDelete && (
-                          <TableCell className="text-right">
-                            <Button variant="ghost" size="icon" className="h-7 w-7 text-slate-400 hover:text-red-600 hover:bg-red-50"
-                              aria-label="Eliminar registro"
-                              onClick={event => { event.stopPropagation(); setDeleteTarget(r); }}>
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </Button>
-                          </TableCell>
-                        )}
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-        </div>
+        <InventoryLog warehouse={selectedWarehouse} records={records} productMap={productMap} lastConsumptionOf={lastConsumptionOf}
+          loading={isLoading} failed={isError} canWrite={Boolean(canWrite)} canDelete={Boolean(canDelete)} currentOnly={currentOnly}
+          onNew={() => setShowForm(true)} onCount={id => { selectProduct(id); setShowForm(true); }} onEdit={openEditRecord}
+          onViewBoxes={setViewBoxesRecord} onDelete={setDeleteTarget} />
 
         {/* ── Formulario de registro / edición ── */}
         <Dialog open={showForm} onOpenChange={open => { if (!open) requestClose(); }}>
