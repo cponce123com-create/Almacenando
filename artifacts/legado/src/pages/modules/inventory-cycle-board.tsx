@@ -11,6 +11,8 @@ import { todayPeru } from "@/lib/date";
 import { ColumnHeader } from "@/components/ColumnHeader";
 import { EMPTY_VIEW, collator, describeFilters, filterRows, isActive, normalize, sortRows, type Column, type TableView } from "@/lib/table-view";
 
+export type Category = "Colorante" | "Auxiliar";
+
 export interface CycleProduct {
   id: string; cycleId: string; productId: string;
   initialQuantity: number | null; finalQuantity: number | null;
@@ -21,7 +23,9 @@ export interface CycleProduct {
   /** Pesajes que suman el conteo físico. */
   countParts: number;
   code: string; productName: string; unit: string;
-  warehouse: string; location?: string | null; category?: string | null;
+  warehouse: string; location?: string | null;
+  /** Colorante o auxiliar, según el maestro o el código. */
+  category: Category;
   currentQuantity: number | null; currentBalanceDate: string | null; currentUltimoConsumo: string | null;
 }
 
@@ -45,6 +49,13 @@ export function laneOf(p: Pick<CycleProduct, "status" | "difference">): Lane {
   if (p.status === "counted" || p.status === "verified") return p.difference !== null && Math.abs(p.difference) < 0.01 ? "balanced" : "difference";
   return "pending";
 }
+
+const isDone = (p: CycleProduct) => { const lane = laneOf(p); return lane === "balanced" || lane === "difference"; };
+
+const CATEGORY_NOUNS: Record<Category, { title: string; one: string; many: string }> = {
+  Colorante: { title: "Colorantes", one: "colorante", many: "colorantes" },
+  Auxiliar: { title: "Auxiliares", one: "auxiliar", many: "auxiliares" },
+};
 
 // ── Antigüedad del último consumo ─────────────────────────────────────────────
 
@@ -84,16 +95,17 @@ const OLD_NEW: [string, string] = ["Más antiguo primero", "Más reciente primer
 const isUncounted = (lane: Lane) => lane === "pending" || lane === "skipped";
 
 const COLUMNS = {
-  code: { id: "code", title: "Código", value: p => p.code, facet: p => p.code, sortLabels: AZ, className: "lg:w-[6.5rem]" },
+  code: { id: "code", title: "Código", value: p => p.code, facet: p => p.code, sortLabels: AZ, className: "lg:w-[6.25rem]" },
   name: { id: "name", title: "Producto", value: p => p.productName, facet: p => p.productName, sortLabels: AZ },
-  lane: { id: "lane", title: "Estado", value: p => LANE_ORDER.indexOf(laneOf(p)), facet: p => LANES[laneOf(p)].title, facetOrder: LANE_ORDER.map(lane => LANES[lane].title), sortLabels: ["Por contar primero", "Por contar al final"], className: "lg:w-[7.5rem]" },
-  location: { id: "location", title: "Ubicación", value: p => p.location || null, facet: p => p.location || "Sin ubicación", sortLabels: AZ, className: "lg:w-[7.5rem]" },
+  category: { id: "category", title: "Categoría", value: p => p.category, facet: p => p.category, sortLabels: AZ, className: "lg:w-[7rem]" },
+  lane: { id: "lane", title: "Estado", value: p => LANE_ORDER.indexOf(laneOf(p)), facet: p => LANES[laneOf(p)].title, facetOrder: LANE_ORDER.map(lane => LANES[lane].title), sortLabels: ["Por contar primero", "Por contar al final"], className: "lg:w-[7rem]" },
+  location: { id: "location", title: "Ubicación", value: p => p.location || null, facet: p => p.location || "Sin ubicación", sortLabels: AZ, className: "lg:w-[7rem]" },
   consumption: { id: "consumption", title: "Último consumo", value: p => daysSinceConsumption(p.currentUltimoConsumo) === null ? null : p.currentUltimoConsumo, facet: p => ageRange(p.currentUltimoConsumo), facetOrder: AGES, sortLabels: OLD_NEW, className: "lg:w-44" },
-  counted: { id: "counted", title: "Contado", value: p => p.countedDate, facet: p => p.countedDate ?? "Sin fecha", sortLabels: OLD_NEW, className: "lg:w-[7.5rem]" },
+  counted: { id: "counted", title: "Contado", value: p => p.countedDate, facet: p => p.countedDate ?? "Sin fecha", sortLabels: OLD_NEW, className: "lg:w-[7rem]" },
   now: { id: "now", title: "Saldo NOW", value: p => p.currentQuantity, range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-36" },
-  system: { id: "system", title: "Sistema", value: p => isUncounted(laneOf(p)) ? p.currentQuantity : systemAtCount(p), range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-[7.5rem]" },
-  physical: { id: "physical", title: "Físico", value: p => p.physicalCount, range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-[7.5rem]" },
-  difference: { id: "difference", title: "Diferencia", value: p => p.difference, facet: differenceKind, facetOrder: ["Falta", "Sobra", "Sin diferencia", "Sin comparar"], sortLabels: ["Faltantes primero", "Sobrantes primero"], align: "right", className: "lg:w-[7.5rem]" },
+  system: { id: "system", title: "Sistema", value: p => isUncounted(laneOf(p)) ? p.currentQuantity : systemAtCount(p), range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-[7.25rem]" },
+  physical: { id: "physical", title: "Físico", value: p => p.physicalCount, range: true, sortLabels: LOW_HIGH, align: "right", className: "lg:w-[7.25rem]" },
+  difference: { id: "difference", title: "Diferencia", value: p => p.difference, facet: differenceKind, facetOrder: ["Falta", "Sobra", "Sin diferencia", "Sin comparar"], sortLabels: ["Faltantes primero", "Sobrantes primero"], align: "right", className: "lg:w-[7.25rem]" },
 } satisfies Record<string, Column<CycleProduct>>;
 
 function differenceKind(p: CycleProduct): string {
@@ -101,10 +113,15 @@ function differenceKind(p: CycleProduct): string {
   return Math.abs(p.difference) < 0.01 ? "Sin diferencia" : p.difference < 0 ? "Falta" : "Sobra";
 }
 
-function columnsOf(view: View): Column<CycleProduct>[] {
-  const { code, name, lane, location, consumption, counted, now, system, physical, difference } = COLUMNS;
-  if (view === "all") return [code, name, lane, location, system, physical, difference];
-  return isUncounted(view) ? [code, name, location, consumption, now] : [code, name, location, counted, system, physical, difference];
+/** Con una categoría elegida, su columna sobra y deja más espacio al nombre. */
+function columnsOf(view: View, category: Category | null): Column<CycleProduct>[] {
+  return allColumns(view).filter(column => category === null || column.id !== "category");
+}
+
+function allColumns(view: View): Column<CycleProduct>[] {
+  const { code, name, category, lane, location, consumption, counted, now, system, physical, difference } = COLUMNS;
+  if (view === "all") return [code, name, category, lane, location, system, physical, difference];
+  return isUncounted(view) ? [code, name, category, location, consumption, now] : [code, name, category, location, counted, system, physical, difference];
 }
 
 /** Orden sin elegir columna: primero lo que más conviene atender. */
@@ -120,16 +137,16 @@ function suggested(a: CycleProduct, b: CycleProduct): number {
 // ── Preferencias de la vista: se conservan al ir a contar y volver ────────────
 
 /** Cada tarjeta es su propia tabla, con su orden y sus filtros. */
-interface ViewState { view: View | null; tables: Partial<Record<View, TableView>> }
+interface ViewState { view: View | null; category: Category | null; tables: Partial<Record<View, TableView>> }
 const VIEW_KEY = "cycle_board_table";
 function loadView(): ViewState {
-  const fallback: ViewState = { view: null, tables: {} };
+  const fallback: ViewState = { view: null, category: null, tables: {} };
   try { return { ...fallback, ...JSON.parse(sessionStorage.getItem(VIEW_KEY) ?? "{}") }; } catch { return fallback; }
 }
 
 // ── Tablero ───────────────────────────────────────────────────────────────────
 
-export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
+export function CycleBoard({ products: allProducts, onCount, onOpen, onExportPdf }: {
   products: CycleProduct[];
   onCount: (product: CycleProduct) => void;
   onOpen: (product: CycleProduct) => void;
@@ -139,6 +156,15 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
   const [state, setState] = useState(loadView);
   const [search, setSearch] = useState("");
   useEffect(() => { try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(state)); } catch { /* sin espacio */ } }, [state]);
+
+  // La categoría elegida acota todo el tablero: avance, tarjetas y lista.
+  const { category } = state;
+  const products = useMemo(() => category ? allProducts.filter(p => p.category === category) : allProducts, [allProducts, category]);
+  const noun = category ? CATEGORY_NOUNS[category] : { one: "producto", many: "productos" };
+  const categories = useMemo(() => ([null, "Colorante", "Auxiliar"] as const).map(value => {
+    const rows = value ? allProducts.filter(p => p.category === value) : allProducts;
+    return { value, total: rows.length, done: rows.filter(isDone).length };
+  }), [allProducts]);
 
   const byLane = useMemo(() => {
     const result: Record<Lane, CycleProduct[]> = { pending: [], recount: [], difference: [], balanced: [], skipped: [] };
@@ -157,7 +183,7 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
     byLane.recount.length > 0 && `${byLane.recount.length} por recontar`,
   ].filter(Boolean).join(" y ");
 
-  const columns = useMemo(() => columnsOf(view), [view]);
+  const columns = useMemo(() => columnsOf(view, category), [view, category]);
   const table = state.tables[view] ?? EMPTY_VIEW;
   const updateTable = (change: (current: TableView) => TableView) =>
     setState(current => ({ ...current, tables: { ...current.tables, [view]: change(current.tables[view] ?? EMPTY_VIEW) } }));
@@ -180,9 +206,22 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
   return (
     <div className="space-y-4">
       <section aria-label="Avance del ciclo" className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+        {(category || categories.every(item => item.total > 0)) && (
+          <div role="group" aria-label="Categoría" className="mb-4 grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 sm:inline-grid sm:min-w-[28rem]">
+            {categories.map(item => (
+              <button key={item.value ?? "all"} type="button" aria-pressed={category === item.value} onClick={() => setState(current => ({ ...current, category: item.value }))}
+                aria-label={`${item.value ? CATEGORY_NOUNS[item.value].title : "Todo"}: ${item.done} de ${item.total} contados`}
+                className={`flex min-h-10 flex-col items-center justify-center rounded-md px-2 py-1 text-sm transition-colors sm:flex-row sm:gap-2 ${category === item.value
+                  ? "bg-white font-semibold text-teal-800 shadow-sm" : "text-slate-600 hover:text-slate-900"}`}>
+                {item.value ? CATEGORY_NOUNS[item.value].title : "Todo"}
+                <span className="text-xs font-normal tabular-nums text-slate-500">{item.done}/{item.total}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-1">
           <p className="text-slate-600">
-            <span className="text-3xl font-bold tabular-nums text-slate-900">{counted}</span> de {total} productos contados
+            <span className="text-3xl font-bold tabular-nums text-slate-900">{counted}</span> de {total} {noun.many} contados
           </p>
           <p className="text-sm text-slate-500">
             {countedToday > 0 && <><strong className="text-slate-700">{countedToday}</strong> hoy · </>}
@@ -218,13 +257,13 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
           </div>
           {view === "pending" && (
             <Button type="button" variant="outline" className="h-10 max-sm:w-10 max-sm:p-0" aria-label="Hoja PDF para contar" disabled={visible.length === 0}
-              onClick={() => onExportPdf(visible, describeFilters(columns, table.filters) || "Todos")} title="Hoja para anotar a mano los primeros 10 productos de la lista">
+              onClick={() => onExportPdf(visible, [category && CATEGORY_NOUNS[category].title, describeFilters(columns, table.filters)].filter(Boolean).join("; ") || "Todos")} title="Hoja para anotar a mano los primeros 10 productos de la lista">
               <FileText className="h-4 w-4 sm:mr-1.5" /> <span className="max-sm:hidden">Hoja PDF</span>
             </Button>
           )}
           {(filtered || table.sort) && (
             <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-600">
-              <span role="status">{filtered ? `${visible.length} de ${source.length} productos` : `${source.length} productos`}</span>
+              <span role="status">{filtered ? `${visible.length} de ${source.length} ${noun.many}` : `${source.length} ${noun.many}`}</span>
               {filtered && <button type="button" className="min-h-8 font-medium text-teal-800 hover:underline" onClick={clearFilters}>Quitar filtros</button>}
               {table.sort && <button type="button" className="min-h-8 font-medium text-teal-800 hover:underline" onClick={() => updateTable(current => ({ ...current, sort: null }))}>Volver al orden sugerido</button>}
             </div>
@@ -233,7 +272,7 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
 
         {/* Alto limitado en computadora para que los títulos queden fijos al bajar, como en Excel */}
         <div className="lg:max-h-[calc(100vh-7rem)] lg:overflow-auto">
-          <table className="w-full border-separate border-spacing-0 text-left text-sm max-lg:block lg:min-w-[59rem] lg:table-fixed">
+          <table className="w-full border-separate border-spacing-0 text-left text-sm max-lg:block lg:min-w-[64rem] lg:table-fixed">
             <thead className="max-lg:block">
               <tr className="max-lg:flex max-lg:gap-2 max-lg:overflow-x-auto max-lg:border-b max-lg:border-slate-200 max-lg:p-3">
                 {columns.map(column => (
@@ -246,7 +285,7 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
                       return { ...current, filters };
                     })} />
                 ))}
-                <th scope="col" className="hidden border-b border-slate-200 bg-slate-50 lg:sticky lg:top-0 lg:z-10 lg:table-cell lg:w-28"><span className="sr-only">Acción</span></th>
+                <th scope="col" className="hidden border-b border-slate-200 bg-slate-50 lg:sticky lg:top-0 lg:z-10 lg:table-cell lg:w-[6.75rem]"><span className="sr-only">Acción</span></th>
               </tr>
             </thead>
             <tbody className="max-lg:block">
@@ -256,7 +295,7 @@ export function CycleBoard({ products, onCount, onOpen, onExportPdf }: {
           {visible.length === 0 && (
             <div className="flex flex-col items-center gap-2 px-4 py-14 text-center text-sm text-slate-500">
               {filtered ? <PackageX className="h-8 w-8 text-slate-300" /> : <CheckCircle2 className="h-8 w-8 text-emerald-500" />}
-              <p>{filtered ? "Ningún producto coincide con el filtro." : view === "all" ? "El ciclo no tiene productos." : LANES[view].empty}</p>
+              <p>{filtered ? "Ningún producto coincide con el filtro." : view === "all" ? "El ciclo no tiene productos." : LANES[view].empty.replace("productos", noun.many).replace("producto", noun.one)}</p>
             </div>
           )}
         </div>
@@ -274,6 +313,7 @@ function Cell({ column, product: p }: { column: string; product: CycleProduct })
     : <span className={`font-mono tabular-nums ${strong ? "font-semibold text-slate-900" : ""}`}>{fmt(value)} <span className="font-sans text-xs text-slate-500">{p.unit}</span></span>;
   switch (column) {
     case "code": return <span className="font-mono text-xs">{p.code}</span>;
+    case "category": return <>{p.category}</>;
     case "lane": return <LaneTag lane={laneOf(p)} />;
     case "location": return p.location ? <>{p.location}</> : <span className="text-slate-400">Sin ubicación</span>;
     case "consumption": return <span title={p.currentUltimoConsumo ?? undefined} className={isOld(p) ? "font-medium text-amber-800" : ""}>{consumptionAge(p.currentUltimoConsumo)}</span>;
@@ -309,6 +349,7 @@ function ProductRow({ product: p, columns, showLane, onCount, onOpen }: {
           <button type="button" aria-label={`Ver detalle de ${p.productName}`} className="block rounded text-left font-semibold leading-snug text-slate-900">{p.productName}</button>
           <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
             <span className="font-mono lg:hidden">{p.code}</span>
+            {columns.some(column => column.id === "category") && <span className="lg:hidden">{p.category}</span>}
             {showLane && <span className="lg:hidden"><LaneTag lane={lane} /></span>}
             {!isUncounted(lane) && p.countedDate && <span className="lg:hidden">Contado el {p.countedDate}</span>}
             {p.countParts > 1 && <span>{p.countParts} partes sumadas</span>}
@@ -357,6 +398,7 @@ export function ProductDetailDialog({ product: p, canVerify, verifying, onVerify
   const hasCount = p.physicalCount !== null;
   const facts: Array<[string, string]> = [
     ...(hasCount ? [["Contado", `${p.countedDate ?? "sin fecha"}${p.countParts > 1 ? `, suma de ${p.countParts} partes` : ""}`] as [string, string]] : []),
+    ["Categoría", p.category],
     ["Ubicación", p.location || "Sin ubicación registrada"],
     ["Último consumo", p.currentUltimoConsumo && p.currentUltimoConsumo > "2013-01-01" ? `${p.currentUltimoConsumo} (${consumptionAge(p.currentUltimoConsumo).toLowerCase()})` : "Sin fecha confiable"],
     ["Saldo NOW", p.currentQuantity === null ? "Sin saldo cargado" : `${fmt(p.currentQuantity)} ${p.unit}${p.currentBalanceDate ? `, al ${p.currentBalanceDate}` : ""}`],

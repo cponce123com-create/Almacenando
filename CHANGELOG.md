@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-29 — Conteo Cíclico: colorantes y auxiliares
+
+- Selector Todo / Colorantes / Auxiliares con lo contado de cada grupo. Acota el avance, las tarjetas, la lista y la hoja PDF.
+- Columna "Categoría" con orden y filtro, también en el Excel del ciclo y en el combinado.
+- Son colorantes los códigos 0200 a 0299, salvo que el Maestro de Productos diga "Colorante" o "Auxiliar", que ahora se pueden elegir ahí.
+
 ## 2026-12-28 — Conteo Cíclico: ordenar y filtrar por columna
 
 - Cada columna se ordena con un clic en su título: ascendente, descendente y de vuelta al orden sugerido.

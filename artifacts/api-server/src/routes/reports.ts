@@ -9,6 +9,7 @@ import {
 import { count, sql, and, gte, lte, eq, desc, asc, ilike, or, inArray } from "drizzle-orm";
 import { requireAuth, requireRole } from "../lib/auth.js";
 import { asyncHandler } from "../lib/async-handler.js";
+import { productCategory } from "../lib/product-category.js";
 import { groupCounts, round3, type CountGroup } from "../lib/inventory-count.js";
 
 import { z } from "zod/v4";
@@ -495,6 +496,7 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
       return {
         "Código": r.product.code,
         "Producto": r.product.name,
+        "Categoría": productCategory(r.product),
         "UM": r.product.unit,
         "Saldo Inicial": r.cp.initialQuantity,        // number | null
         "Saldo al Contar": balanceAtCount(r.cp),       // number | null
@@ -521,6 +523,7 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
       return {
         "Código": r.product.code,
         "Producto": r.product.name,
+        "Categoría": productCategory(r.product),
         "UM": r.product.unit,
         "Fecha": toDate(r.record.recordDate),            // Date | null
         "Almacén": r.record.warehouse,
@@ -535,6 +538,7 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
       return {
         "Código": r.product.code,
         "Producto": r.product.name,
+        "Categoría": productCategory(r.product),
         "UM": r.product.unit,
         "Fecha": toDate(r.record.recordDate),            // Date | null
         "Almacén": r.record.warehouse,
@@ -707,13 +711,14 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
 
   // ── Construir el consolidado ──
   // Mapa de producto.id → datos básicos (code, name, unit, productName)
-  const productInfoMap = new Map<string, { code: string; type: string | null; productName: string; unit: string }>();
+  const productInfoMap = new Map<string, { code: string; type: string | null; productName: string; category: string; unit: string }>();
   for (const r of allCycleProducts) {
     if (!productInfoMap.has(r.product.id)) {
       productInfoMap.set(r.product.id, {
         code: r.product.code,
         type: r.product.type,
         productName: r.product.name,
+        category: productCategory(r.product),
         unit: r.product.unit,
       });
     }
@@ -731,6 +736,7 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
     return {
       "Código": info.code,
       "Producto": info.productName,
+      "Categoría": info.category,
       "UM": info.unit,
       "Ciclos": cycleCount,
       "Saldo Inicial": firstInitialQty,                 // number | null
@@ -753,6 +759,7 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
       "Ciclo": r.cycleName,
       "Código": r.product.code,
       "Producto": r.product.name,
+      "Categoría": productCategory(r.product),
       "UM": r.product.unit,
       "Saldo Inicial": r.cp.initialQuantity,          // number | null
       "Saldo al Contar": balanceAtCount(r.cp),         // number | null
@@ -770,6 +777,7 @@ router.post("/export/consolidated-cycles", requireAuth, requireRole("admin", "su
     return {
       "Código": r.product.code,
       "Producto": r.product.name,
+      "Categoría": productCategory(r.product),
       "UM": r.product.unit,
       "Fecha": toDate(r.record.recordDate),            // Date | null
       "Almacén": r.record.warehouse,

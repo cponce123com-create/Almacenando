@@ -264,11 +264,17 @@ describe("ciclo", () => {
     await count("p4", [{ weight: "470" }]);
     await count("p4", [{ weight: "1000" }]);
     const consolidated = await sheet(request(app).post("/reports/export/consolidated-cycles").send({ cycleIds: [cycleId] }), "Resumen Consolidado");
-    expect(consolidated.find(r => r["Código"] === "0004-0001")).toMatchObject({ "Conteo Físico": 1470, "Diferencia": 0 });
+    expect(consolidated.find(r => r["Código"] === "0004-0001")).toMatchObject({ "Categoría": "Auxiliar", "Conteo Físico": 1470, "Diferencia": 0 });
     const diff = await sheet(request(app).get(`/reports/export/inventory-cycle-progress?cycleId=${cycleId}`), "Diferencias");
-    expect(diff.find(r => r["Código"] === "0004-0001")).toMatchObject({ "Saldo al Contar": 1470, "Conteo Físico": 1470, "Diferencia": 0 });
+    expect(diff.find(r => r["Código"] === "0004-0001")).toMatchObject({ "Categoría": "Auxiliar", "Saldo al Contar": 1470, "Conteo Físico": 1470, "Diferencia": 0 });
     const inventory = await sheet(request(app).get("/reports/export/inventory"), "Inventario");
     expect(inventory.map(r => r["Diferencia del Producto"])).toEqual([0, 0, 0]);
+  });
+
+  it("el avance distingue colorantes de auxiliares", async () => {
+    await rows("update products set category='Colorante' where id='p2'");
+    const { products } = (await request(app).get(`/inventory-cycles/${cycleId}/progress`).set(as("admin"))).body;
+    expect(Object.fromEntries(products.map((p: any) => [p.productId, p.category]))).toMatchObject({ p1: "Auxiliar", p2: "Colorante" });
   });
 
   it("el centro de trabajo no reporta faltantes por partes", async () => {
