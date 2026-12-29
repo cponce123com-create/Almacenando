@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { AGES, ageRange, consumptionAge, daysSinceConsumption } from "@/lib/consumption";
 import { momentLabel, todayPeru } from "@/lib/date";
+import { BalanceChangePanel } from "./inventory-balance-change";
 import { ColumnHeaders } from "@/components/ColumnHeader";
 import { EMPTY_VIEW, collator, describeFilters, filterRows, isActive, normalize, sortRows, type Column, type TableView } from "@/lib/table-view";
 
@@ -72,7 +73,7 @@ const systemAtCount = (p: CycleProduct) => p.physicalCount !== null && p.differe
 /** Contado y sin alerta de consumo, pero NOW ya no tiene el saldo contra el que se comparó. */
 function balanceMoved(p: CycleProduct): "matches" | "changed" | null {
   const system = systemAtCount(p);
-  if (!isDone(p) || p.currentQuantity === null || system === null || Math.abs(p.currentQuantity - system) < 0.01) return null;
+  if (!isDone(p) || p.currentQuantity === null || system === null || Math.abs(p.currentQuantity - system) < 0.0005) return null;
   // Si NOW llegó justo a lo contado, el ajuste ya se hizo.
   return Math.abs(p.currentQuantity - p.physicalCount!) < 0.01 ? "matches" : "changed";
 }
@@ -411,13 +412,14 @@ function ProductRow({ product: p, columns, showLane, readOnly, onCount, onOpen }
 
 // ── Detalle ───────────────────────────────────────────────────────────────────
 
-export function ProductDetailDialog({ product: p, canVerify, verifying, readOnly = false, onVerify, onCount, onClose }: {
-  product: CycleProduct | null; canVerify: boolean; verifying: boolean; readOnly?: boolean;
+export function ProductDetailDialog({ product: p, canVerify, canUpdateBalance, verifying, readOnly = false, onVerify, onCount, onClose }: {
+  product: CycleProduct | null; canVerify: boolean; canUpdateBalance: boolean; verifying: boolean; readOnly?: boolean;
   onVerify: (p: CycleProduct) => void; onCount: (p: CycleProduct) => void; onClose: () => void;
 }) {
   if (!p) return null;
   const lane = laneOf(p);
   const hasCount = p.physicalCount !== null;
+  const changed = p.inventoryRecordId !== null && p.currentQuantity !== null && systemAtCount(p) !== null && (lane === "recount" || balanceMoved(p) !== null);
   const facts: Array<[string, string]> = [
     ...(hasCount ? [["Contado", `${momentLabel(p.countedAt, p.countedDate)}${p.countParts > 1 ? `, suma de ${p.countParts} partes` : ""}`] as [string, string]] : []),
     ["Categoría", p.category],
@@ -447,7 +449,11 @@ export function ProductDetailDialog({ product: p, canVerify, verifying, readOnly
             ))}
           </dl>
         )}
-        {lane === "recount" && (
+        {changed && (
+          <BalanceChangePanel recordId={p.inventoryRecordId!} unit={p.unit} counted={p.physicalCount!} before={systemAtCount(p)!} canUpdate={canUpdateBalance} onUpdated={onClose}
+            change={{ quantity: p.currentQuantity!, balanceDate: p.currentBalanceDate, ultimoConsumo: p.currentUltimoConsumo, consumptionAlert: lane === "recount" }} />
+        )}
+        {lane === "recount" && !changed && (
           <p className="flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> NOW registró consumo después de este conteo. Vuelve a pesarlo para que el resultado sea válido.
           </p>

@@ -369,7 +369,7 @@ export default function InventoryProgressPage() {
         )}
       </div>
 
-      <ProductDetailDialog product={selectedProduct} canVerify={canManage} verifying={verifyMutation.isPending}
+      <ProductDetailDialog product={selectedProduct} canVerify={canManage} canUpdateBalance={canManage} verifying={verifyMutation.isPending}
         onVerify={product => verifyMutation.mutate(product.productId)} onCount={goCount} onClose={() => setSelectedProduct(null)} />
 
       {/* Safe Q1 reset: archive first, then create the clean board */}

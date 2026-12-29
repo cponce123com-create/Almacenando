@@ -12,6 +12,7 @@ import { and, asc, count, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import {
   db, inventoryCyclesTable, inventoryCycleProductsTable, inventoryRecordsTable,
 } from "@workspace/db";
+import { todayPeru } from "./date.js";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export type Executor = typeof db | Tx;
@@ -148,7 +149,7 @@ const recordOrder = [asc(inventoryRecordsTable.recordDate), asc(inventoryRecords
 
 /**
  * Recalcula un producto del ciclo a partir de sus registros vigentes.
- * `newCount` indica que se acaba de pesar: limpia la alerta de consumo y la
+ * `newCount` indica que se acaba de pesar o de poner al día el saldo: limpia la alerta de consumo y la
  * verificación. Sin él (editar o borrar), la alerta se conserva.
  */
 export async function recalcCycleProduct(
@@ -197,6 +198,27 @@ export async function recalcCycleProduct(
     } : {}),
     updatedAt: new Date(),
   }).where(eq(inventoryCycleProductsTable.id, current.id));
+}
+
+export interface BalanceChange { quantity: number; balanceDate: string | null; ultimoConsumo: string | null; consumptionAlert: boolean }
+
+/** Días en que un conteo sin ciclo todavía puede ponerse al día con el saldo. */
+const LOOSE_COUNT_DAYS = 7;
+
+/**
+ * Un conteo se puede comparar con el último saldo mientras su inventario siga
+ * abierto: el ciclo activo o, en almacenes sin ciclo, la última semana. En los
+ * cerrados el saldo de hoy ya no tiene relación con lo que se pesó.
+ */
+export function isOpenCount(record: { cycleId: string | null; recordDate: string }, activeCycleId: string | undefined): boolean {
+  if (activeCycleId || record.cycleId) return record.cycleId === activeCycleId;
+  return record.recordDate >= todayPeru(new Date(Date.now() - LOOSE_COUNT_DAYS * 86_400_000));
+}
+
+/** Último saldo cargado, si ya no es el que usó el conteo o si NOW avisó de un consumo. */
+export function balanceChangeOf(group: CountGroup, balance: SystemBalance | undefined, consumptionAlert: boolean): BalanceChange | null {
+  if (!balance || (!consumptionAlert && round3(balance.quantity - group.systemBalance) === 0)) return null;
+  return { quantity: balance.quantity, balanceDate: balance.balanceDate, ultimoConsumo: balance.ultimoConsumo, consumptionAlert };
 }
 
 /** Actualiza los contadores que se muestran en el ciclo. */

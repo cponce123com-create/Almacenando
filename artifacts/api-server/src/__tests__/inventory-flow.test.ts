@@ -135,6 +135,59 @@ describe("conteo por partes", () => {
   });
 });
 
+describe("actualizar el saldo de un conteo", () => {
+  /** Reemplaza el saldo de p1, como al cargar NOW otra vez. */
+  const reload = (quantity: number) => rows("update balance_records set quantity=$1, balance_date='2026-12-29', ultimo_consumo='2026-12-29', batch_id='b2' where id='b1'", [quantity])
+    .then(() => rows("update balance_records set balance_date='2026-12-29', batch_id='b2'"));
+  const log = async (productId = "p1") => (await request(app).get(`/inventory?productId=${productId}`).set(as("admin"))).body.data;
+  const refresh = (id: string, role = "supervisor") => request(app).post(`/inventory/${id}/refresh-balance`).set(as(role));
+
+  it("señala el conteo, compara todas sus partes con el último saldo y quita la alerta", async () => {
+    await count("p1", [{ weight: "465" }]);
+    await count("p1", [{ weight: "1000" }]);
+    expect((await log()).map((r: any) => r.balanceChange)).toEqual([null, null]);
+    await reload(1465);
+    await rows("update inventory_cycle_products set status='consumption_alert' where product_id='p1'");
+    const [record] = await log();
+    expect(record).toMatchObject({ countGroup: { difference: -5 }, balanceChange: { quantity: 1465, balanceDate: "2026-12-29", ultimoConsumo: "2026-12-29", consumptionAlert: true } });
+
+    const res = await refresh(record.id);
+    expect(res.body).toEqual({ previousBalance: 1465, balanceDate: "2026-12-29", difference: 0 });
+    expect(await cycleProduct("p1")).toEqual({ status: "counted", physical_count: 1465, difference: 0 });
+    expect((await log()).map((r: any) => [r.previousBalance, r.balanceChange])).toEqual([[1465, null], [1465, null]]);
+    // La alerta no vuelve con el mismo consumo.
+    expect(await rows("select final_ultimo_consumo::text as d, final_balance_batch_id as b from inventory_cycle_products where product_id='p1'")).toEqual([{ d: "2026-12-29", b: "b2" }]);
+    const [audit] = await rows<{ details: string }>("select details::text as details from audit_logs where resource='inventory_record' and details::text like '%refresh_balance%'");
+    expect(audit!.details).toContain("1470");
+  });
+
+  it("detecta consumos de pocos gramos", async () => {
+    await count("p1", [{ weight: "1470" }]);
+    await reload(1469.995);
+    expect((await log())[0].balanceChange).toMatchObject({ quantity: 1469.995, consumptionAlert: false });
+  });
+
+  it("no toca inventarios cerrados, reemplazados ni productos sin saldo, y pide supervisor", async () => {
+    await count("p1", [{ weight: "1470" }]);
+    await reload(1400);
+    const [{ id }] = await log();
+    expect((await refresh(id, "operator")).status).toBe(403);
+    expect((await refresh("old")).status).toBe(409);
+    expect((await log("p4"))[0].balanceChange).toBeNull();
+    expect((await refresh("nada")).status).toBe(404);
+
+    await count("p1", [{ weight: "1400" }], { countMode: "replace" });
+    expect((await refresh(id)).status).toBe(409);
+    const [current] = await log();
+    await rows("delete from balance_records where id='b1'");
+    expect((await log())[0].balanceChange).toBeNull();
+    expect((await refresh(current.id)).status).toBe(409);
+
+    await request(app).post(`/inventory-cycles/${cycleId}/close`).set(as("supervisor")).send({ markPendingAsSkipped: true });
+    expect((await refresh(current.id)).body.error).toMatch(/cerrado/);
+  });
+});
+
 describe("avance del conteo", () => {
   const context = async () => (await request(app).get("/inventory/count-context?warehouse=Q1").set(as("operator"))).body;
 

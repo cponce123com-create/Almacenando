@@ -16,13 +16,14 @@ import { logger } from "../lib/logger.js";
 import { validateMimeType } from "../lib/validate-mime.js";
 import { isIsoDate, todayPeru } from "../lib/date.js";
 import {
-  balanceKey, currentCountsSql, groupCounts, loadLatestBalances, lockActiveCycle, lockCycle, parseQuantity,
+  balanceChangeOf, balanceKey, currentCountsSql, groupCounts, isOpenCount, loadLatestBalances, lockActiveCycle, lockCycle, parseQuantity,
   recalcCycleProduct, refreshCycleCounters, round3, supersedeCounts, type CountGroup, type Executor,
 } from "../lib/inventory-count.js";
 
 /**
  * Inventario
  * GET /inventory, POST /inventory, PUT /inventory/:id, DELETE /inventory/:id
+ * POST /inventory/:id/refresh-balance
  * GET /inventory/product-count, GET /inventory/template, POST /inventory/import
  *
  * Las reglas de cálculo (partes, reconteos, diferencias) están en lib/inventory-count.ts
@@ -325,6 +326,26 @@ router.get("/", requireAuth, asyncHandler(async (req, res) => {
 
   const groups = await loadCountGroups(db, productIds);
 
+  // Conteos abiertos cuyo saldo ya no es el último que se cargó.
+  const activeCycles = new Map((await db.select({ id: inventoryCyclesTable.id, warehouse: inventoryCyclesTable.warehouse })
+    .from(inventoryCyclesTable).where(eq(inventoryCyclesTable.status, "active"))).map(cycle => [cycle.warehouse, cycle.id]));
+  const balances = new Map<string, Awaited<ReturnType<typeof loadLatestBalances>>>();
+  for (const name of new Set(flatRecords.map(r => r.warehouse))) balances.set(name, await loadLatestBalances(db, name));
+  const alerts = new Set(activeCycles.size === 0 ? [] : (await db.select({ productId: inventoryCycleProductsTable.productId })
+    .from(inventoryCycleProductsTable)
+    .where(and(
+      inArray(inventoryCycleProductsTable.cycleId, [...activeCycles.values()]),
+      inArray(inventoryCycleProductsTable.productId, productIds),
+      eq(inventoryCycleProductsTable.status, "consumption_alert"),
+    ))).map(row => row.productId));
+  const productById = new Map(records.map(r => [r.products.id, r.products]));
+  const balanceChange = (r: InventoryRow) => {
+    const group = groups.get(r.id);
+    if (!group || !isOpenCount(r, activeCycles.get(r.warehouse))) return null;
+    const product = productById.get(r.productId)!;
+    return balanceChangeOf(group, balances.get(r.warehouse)?.get(balanceKey(product.type, product.code)), alerts.has(r.productId));
+  };
+
   const lcMap = new Map<string, string>();
   for (const row of lcRows) {
     if (row.lastConsumptionDate) lcMap.set(row.productId, row.lastConsumptionDate);
@@ -336,6 +357,7 @@ router.get("/", requireAuth, asyncHandler(async (req, res) => {
       boxes: boxMap.get(r.id) ?? [],
       // Total del producto (todas sus partes) y diferencia contra el sistema.
       countGroup: groups.get(r.id) ?? null,
+      balanceChange: balanceChange(r),
       lastConsumptionDate: lcMap.get(r.productId) ?? null,
     })),
     total,
@@ -759,6 +781,60 @@ router.put(
         .map(key => [key, { before: before[key], after: after[key] }]));
       void writeAuditLog({ userId: authedReq.userId, action: "update", resource: "inventory_record", resourceId: id, details: { changes }, ipAddress: req.ip as string });
       res.json({ ...updated, ...(photoWarnings > 0 ? { photoWarnings } : {}) });
+    } catch (err) {
+      if (err instanceof CountError) { res.status(err.status).json({ error: err.message }); return; }
+      throw err;
+    }
+  })
+);
+
+// ── Actualizar saldo ──────────────────────────────────────────────────────────
+// Vuelve a comparar lo ya contado con el último saldo cargado, sin pesar otra vez.
+// El valor sale del servidor: nadie escribe el saldo a mano.
+
+router.post(
+  "/:id/refresh-balance",
+  requireAuth,
+  requireRole("supervisor", "admin"),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id as string;
+    const authedReq = req as AuthenticatedRequest;
+    try {
+      const result = await db.transaction(async (tx) => {
+        const [found] = await tx.select({ warehouse: inventoryRecordsTable.warehouse }).from(inventoryRecordsTable).where(eq(inventoryRecordsTable.id, id)).limit(1);
+        if (!found) throw new CountError(404, "Registro no encontrado");
+        const cycle = await lockActiveCycle(tx, found.warehouse);
+        const [record] = await tx.select().from(inventoryRecordsTable).where(eq(inventoryRecordsTable.id, id)).limit(1);
+        if (!record) throw new CountError(404, "Registro no encontrado");
+        if (record.supersededAt) throw new CountError(409, "Este registro fue reemplazado por un reconteo.");
+        if (!isOpenCount(record, cycle?.id)) throw new CountError(409, "Este conteo es de un inventario ya cerrado. Su saldo no se actualiza.");
+
+        const [product] = await tx.select().from(productsTable).where(eq(productsTable.id, record.productId)).limit(1);
+        const balance = product && (await loadLatestBalances(tx, record.warehouse)).get(balanceKey(product.type, product.code));
+        if (!balance) throw new CountError(409, "El último saldo cargado no incluye este producto.");
+
+        // Todas las partes del producto se comparan con el mismo saldo.
+        await tx.update(inventoryRecordsTable).set({ previousBalance: balance.quantity, updatedAt: new Date() })
+          .where(and(
+            eq(inventoryRecordsTable.productId, record.productId), eq(inventoryRecordsTable.warehouse, record.warehouse),
+            isNull(inventoryRecordsTable.supersededAt),
+            record.cycleId
+              ? eq(inventoryRecordsTable.cycleId, record.cycleId)
+              : and(isNull(inventoryRecordsTable.cycleId), eq(inventoryRecordsTable.recordDate, record.recordDate)),
+          ));
+        if (record.cycleId) {
+          await recalcCycleProduct(tx, record.cycleId, record.productId, { balance });
+          await refreshCycleCounters(tx, record.cycleId);
+        }
+        const group = (await loadCountGroups(tx, [record.productId])).get(id);
+        return { before: record.previousBalance, balance, difference: group?.difference ?? null };
+      });
+      void writeAuditLog({
+        userId: authedReq.userId, action: "update", resource: "inventory_record", resourceId: id,
+        details: { reason: "refresh_balance", changes: { previousBalance: { before: result.before, after: result.balance.quantity } }, balanceDate: result.balance.balanceDate },
+        ipAddress: req.ip as string,
+      });
+      res.json({ previousBalance: result.balance.quantity, balanceDate: result.balance.balanceDate, difference: result.difference });
     } catch (err) {
       if (err instanceof CountError) { res.status(err.status).json({ error: err.message }); return; }
       throw err;

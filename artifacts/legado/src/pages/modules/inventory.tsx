@@ -16,11 +16,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { ClipboardList, Plus, Trash2, Loader2, AlertCircle, Camera, Box, MapPin, Upload, Download, FileSpreadsheet, ScanLine, Copy, ChevronDown, CheckCircle2 } from 'lucide-react';
 
 import {
-  WAREHOUSES, NUM_BOXES, EMPTY_PRODUCTS, EMPTY_BALANCES, today, emptyBoxes, newBox, newRequestId, sinMovimiento, apiJson, apiForm,
+  WAREHOUSES, NUM_BOXES, EMPTY_PRODUCTS, EMPTY_BALANCES, today, emptyBoxes, newBox, newRequestId, sinMovimiento, refreshCountQueries, apiJson, apiForm,
   TARE_PRESETS, COLORANT_TARE, isColorantCode, calcNetWeight,
   BarcodeScanner, PhotoViewer, CoverageStats, BoxesDialog, ConteoPrevio,
   type CountMode, type ProductCount, type Product, type InventoryRecord, type InventoryStats, type BalanceRecord, type BoxEntry,
 } from './inventory-partials';
+import { BalanceChangePanel } from './inventory-balance-change';
 import { InventoryLog } from './inventory-log';
 import { LocationPicker, ProductPicker, type CountContext } from './inventory-pickers';
 
@@ -134,13 +135,7 @@ export default function TomaDeInventarioPage() {
     }
   };
 
-  /** Actualiza el historial, las estadísticas y el tablero del ciclo. */
-  const refreshCounts = () => {
-    for (const key of [
-      "/api/inventory", "/api/inventory/stats", "/api/inventory/product-count", "/api/inventory/count-context", "/api/reports/summary", "/api/locations",
-      "active-cycle", "cycle-progress",
-    ]) void qc.invalidateQueries({ queryKey: [key] });
-  };
+  const refreshCounts = () => refreshCountQueries(qc);
 
   const warnLostPhotos = (saved: { photoWarnings?: number }) => {
     if (!saved.photoWarnings) return;
@@ -584,6 +579,8 @@ export default function TomaDeInventarioPage() {
     setShowForm(true);
   };
 
+  // Se lee de la lista, no de la copia abierta: el aviso desaparece al actualizar el saldo.
+  const editing = editRecordId ? records.find(record => record.id === editRecordId) : undefined;
   const canSubmit = !hasInvalidTare && Boolean(form.productId) && (hasMeasuredBoxes || isZeroCount);
   const canEditSubmit = !hasInvalidTare && Boolean(form.productId) && (hasMeasuredBoxes || manualPhysicalCount.trim() !== "");
 
@@ -667,6 +664,11 @@ export default function TomaDeInventarioPage() {
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                   <span>Guardado: <strong>{lastSaved.name}</strong>, <span className="font-mono">{lastSaved.count.toFixed(3)} {lastSaved.unit}</span></span>
                 </p>
+              )}
+
+              {editing?.balanceChange && editing.countGroup && form.productId === editing.productId && (
+                <BalanceChangePanel recordId={editing.id} unit={productUnit} counted={editing.countGroup.total} before={editing.countGroup.systemBalance}
+                  change={editing.balanceChange} canUpdate={Boolean(canDelete)} onUpdated={balance => setField("previousBalance", String(balance))} />
               )}
 
               {/* 1. Dónde */}
