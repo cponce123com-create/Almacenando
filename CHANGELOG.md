@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-29 — Excel del ciclo con el saldo actual
+
+- En el ciclo abierto, "Saldo Inicial" se reemplaza por "Saldo NOW": el último saldo cargado, igual que en pantalla. "Últ. Consumo" también sale del último saldo.
+- Se agregan "Fecha de Conteo" y "Fecha del Saldo". La diferencia no cambia: compara con el saldo del momento del conteo.
+- El tablero indica de qué fecha son los saldos.
+
 ## 2026-12-29 — Conteo Cíclico: colorantes y auxiliares
 
 - Selector Todo / Colorantes / Auxiliares con lo contado de cada grupo. Acota el avance, las tarjetas, la lista y la hoja PDF.

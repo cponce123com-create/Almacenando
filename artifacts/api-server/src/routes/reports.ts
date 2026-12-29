@@ -10,7 +10,7 @@ import { count, sql, and, gte, lte, eq, desc, asc, ilike, or, inArray } from "dr
 import { requireAuth, requireRole } from "../lib/auth.js";
 import { asyncHandler } from "../lib/async-handler.js";
 import { productCategory } from "../lib/product-category.js";
-import { groupCounts, round3, type CountGroup } from "../lib/inventory-count.js";
+import { balanceKey, groupCounts, loadLatestBalances, round3, type CountGroup } from "../lib/inventory-count.js";
 
 import { z } from "zod/v4";
 
@@ -456,6 +456,7 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
       name: inventoryCyclesTable.name,
       warehouse: inventoryCyclesTable.warehouse,
       startDate: inventoryCyclesTable.startDate,
+      status: inventoryCyclesTable.status,
     })
       .from(inventoryCyclesTable)
       .where(eq(inventoryCyclesTable.id, cycleId))
@@ -491,19 +492,25 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
       : [];
 
     // ── Sheet 1: Diferencias ─────────────────────────────────────────────
+    // En el ciclo abierto importa el último saldo cargado, igual que en pantalla.
+    // En uno cerrado, el de hoy no tiene relación: queda el saldo con que empezó.
+    const balances = cycleInfo.status === "active" ? await loadLatestBalances(db, warehouse) : null;
     const dataDiff = cycleProducts.map(r => {
       const diff = r.cp.difference;
+      const balance = balances?.get(balanceKey(r.product.type, r.product.code));
       return {
         "Código": r.product.code,
         "Producto": r.product.name,
         "Categoría": productCategory(r.product),
         "UM": r.product.unit,
-        "Saldo Inicial": r.cp.initialQuantity,        // number | null
+        ...(balances ? { "Saldo NOW": balance?.quantity ?? null } : { "Saldo Inicial": r.cp.initialQuantity }),
         "Saldo al Contar": balanceAtCount(r.cp),       // number | null
         "Conteo Físico": r.cp.physicalCount,           // number | null
         "Diferencia": diff,                              // number | null
         "Estado": CYCLE_STATUS_LABELS[r.cp.status] ?? r.cp.status,
-        "Últ. Consumo": toDate(r.cp.initialUltimoConsumo),
+        "Últ. Consumo": toDate(balances ? balance?.ultimoConsumo : r.cp.finalUltimoConsumo ?? r.cp.initialUltimoConsumo),
+        "Fecha de Conteo": toDate(r.cp.countedDate),
+        ...(balances ? { "Fecha del Saldo": toDate(balance?.balanceDate) } : {}),
         "Notas / Observaciones": r.cp.notes ?? "",
       };
     });
@@ -551,7 +558,7 @@ router.get("/export/:type", requireAuth, requireRole("admin", "supervisor", "qua
 
     const wb = XLSX.utils.book_new();
     const ws1 = XLSX.utils.json_to_sheet(dataDiff.length > 0 ? dataDiff : [{}]);
-    formatDateColumns(ws1, ["Últ. Consumo"]);
+    formatDateColumns(ws1, ["Últ. Consumo", "Fecha de Conteo", "Fecha del Saldo"]);
     XLSX.utils.book_append_sheet(wb, ws1, "Diferencias");
     const ws2 = XLSX.utils.json_to_sheet(dataDetail.length > 0 ? dataDetail : [{}]);
     formatDateColumns(ws2, ["Fecha"]);

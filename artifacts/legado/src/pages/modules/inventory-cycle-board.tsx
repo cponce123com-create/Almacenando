@@ -177,6 +177,7 @@ export function CycleBoard({ products: allProducts, onCount, onOpen, onExportPdf
   const total = products.length;
   const counted = byLane.balanced.length + byLane.difference.length;
   const percent = total > 0 ? Math.round((counted / total) * 100) : 0;
+  const balanceDate = allProducts.find(p => p.currentBalanceDate)?.currentBalanceDate;
   const countedToday = products.filter(p => p.countedDate === todayPeru() && p.physicalCount !== null).length;
   const remaining = [
     byLane.pending.length > 0 && `${byLane.pending.length} por contar`,
@@ -226,6 +227,7 @@ export function CycleBoard({ products: allProducts, onCount, onOpen, onExportPdf
           <p className="text-sm text-slate-500">
             {countedToday > 0 && <><strong className="text-slate-700">{countedToday}</strong> hoy · </>}
             {remaining ? `quedan ${remaining}` : "todo contado"}
+            {balanceDate && <> · saldos NOW del {balanceDate}</>}
           </p>
         </div>
         <div role="progressbar" aria-label="Productos contados" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}
@@ -402,7 +404,6 @@ export function ProductDetailDialog({ product: p, canVerify, verifying, onVerify
     ["Ubicación", p.location || "Sin ubicación registrada"],
     ["Último consumo", p.currentUltimoConsumo && p.currentUltimoConsumo > "2013-01-01" ? `${p.currentUltimoConsumo} (${consumptionAge(p.currentUltimoConsumo).toLowerCase()})` : "Sin fecha confiable"],
     ["Saldo NOW", p.currentQuantity === null ? "Sin saldo cargado" : `${fmt(p.currentQuantity)} ${p.unit}${p.currentBalanceDate ? `, al ${p.currentBalanceDate}` : ""}`],
-    ["Saldo al iniciar el ciclo", p.initialQuantity === null ? "Sin dato" : `${fmt(p.initialQuantity)} ${p.unit}`],
     ...(p.notes ? [["Observaciones", p.notes] as [string, string]] : []),
   ];
   return (
