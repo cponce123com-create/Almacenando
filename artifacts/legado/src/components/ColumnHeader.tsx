@@ -49,7 +49,7 @@ export function ColumnHeader<T>({ column, rows, sort, filter, onSort, onFilter }
         <Popover open={open} onOpenChange={changeOpen}>
           <PopoverTrigger asChild>
             <button type="button" aria-label={`Filtrar ${column.title}${filtered ? " (activo)" : ""}`}
-              className={`flex h-10 w-9 shrink-0 items-center justify-center rounded lg:h-7 lg:w-7 ${filtered ? "text-teal-800 lg:bg-teal-100" : "text-slate-400 hover:bg-slate-200 hover:text-slate-700"}`}>
+              className={`flex h-10 w-9 shrink-0 items-center justify-center rounded lg:h-7 lg:w-6 ${filtered ? "text-teal-800 lg:bg-teal-100" : "text-slate-400 hover:bg-slate-200 hover:text-slate-700"}`}>
               <Filter className={`h-3.5 w-3.5 ${filtered ? "fill-current" : ""}`} />
             </button>
           </PopoverTrigger>

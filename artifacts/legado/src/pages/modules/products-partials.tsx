@@ -62,6 +62,7 @@ export function sinMovimiento(dateStr: string | null | undefined): { label: stri
 }
 
 export const CATEGORIES = [
+  "Colorante", "Auxiliar",
   "Ácido", "Base", "Solvente", "Oxidante", "Reactivo",
   "Tóxico", "Inflamable", "Otro",
 ];

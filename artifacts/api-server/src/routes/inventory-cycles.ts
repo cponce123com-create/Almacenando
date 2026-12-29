@@ -19,6 +19,7 @@ import { asyncHandler } from "../lib/async-handler.js";
 import { writeAuditLog } from "../lib/audit.js";
 import { parsePagination } from "../lib/pagination.js";
 import { todayPeru } from "../lib/date.js";
+import { productCategory } from "../lib/product-category.js";
 import {
   balanceKey, loadLatestBalances, lockCycle, recalcCycleProduct, refreshCycleCounters,
 } from "../lib/inventory-count.js";
@@ -515,7 +516,7 @@ router.get("/:id/progress", requireAuth, asyncHandler(async (req, res) => {
       unit: r.product.unit,
       warehouse: r.product.warehouse,
       location: currentByCode.get(`${r.product.type ?? ""}::${r.product.code}`)?.locations ?? r.product.location,
-      category: r.product.category,
+      category: productCategory(r.product),
       hazardClass: r.product.hazardClass,
       currentQuantity: currentByCode.get(`${r.product.type ?? ""}::${r.product.code}`)?.quantity ?? null,
       currentBalanceDate: currentByCode.get(`${r.product.type ?? ""}::${r.product.code}`)?.balanceDate ?? null,
@@ -559,7 +560,7 @@ router.get("/:id/recommendations", requireAuth, asyncHandler(async (req, res) =>
     productName: r.product.name,
     unit: r.product.unit,
     location: r.product.location,
-    category: r.product.category,
+    category: productCategory(r.product),
   }));
 
   // Summary

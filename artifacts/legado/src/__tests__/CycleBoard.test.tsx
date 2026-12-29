@@ -5,7 +5,7 @@ import { CycleBoard, ProductDetailDialog, laneOf, type CycleProduct } from "@/pa
 const base: CycleProduct = {
   id: "", cycleId: "c", productId: "", initialQuantity: 100, finalQuantity: null, initialUltimoConsumo: null, finalUltimoConsumo: null,
   status: "pending", countedDate: null, physicalCount: null, countedBy: null, difference: null, notes: null, inventoryRecordId: null,
-  priority: 0, countParts: 0, code: "", productName: "", unit: "KG", warehouse: "Q1", location: null,
+  priority: 0, countParts: 0, code: "", productName: "", unit: "KG", warehouse: "Q1", category: "Auxiliar", location: null,
   currentQuantity: 100, currentBalanceDate: null, currentUltimoConsumo: "2026-12-01",
 };
 const make = (id: string, change: Partial<CycleProduct>): CycleProduct => ({ ...base, id, productId: id, code: `0500-000${id}`, productName: `Producto ${id}`, ...change });
@@ -109,6 +109,27 @@ describe("Tablero del conteo cíclico", () => {
     fireEvent.click(screen.getByRole("button", { name: "Listo" }));
     fireEvent.click(screen.getByRole("button", { name: /Hoja PDF/ }));
     expect(handlers.onExportPdf).toHaveBeenLastCalledWith([expect.objectContaining({ id: "1" })], "Último consumo: Más de 12 meses");
+  });
+
+  it("elegir Colorantes acota avance, tarjetas y lista, y se recuerda", () => {
+    const mixed = products.map(p => ({ ...p, category: ["1", "3", "4"].includes(p.id) ? "Colorante" as const : "Auxiliar" as const }));
+    show(mixed);
+    fireEvent.click(screen.getByRole("button", { name: "Colorantes: 2 de 3 contados" }));
+    expect(screen.getByText(/de 3 colorantes contados/)).toBeInTheDocument();
+    expect(names()).toEqual(["1"]);
+    expect(card(/^Recontar 0/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Hoja PDF/ }));
+    expect(handlers.onExportPdf).toHaveBeenLastCalledWith([expect.objectContaining({ id: "1" })], "Colorantes");
+    cleanup(); show(mixed.filter(p => p.id !== "1")); fireEvent.click(card(/^Por contar/));
+    expect(screen.getByText("No queda ningún colorante por contar.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Todo:/ }));
+    expect(names()).toEqual(["2"]);
+  });
+
+  it("la categoría también es una columna con filtro, y no aparece el selector si solo hay una", () => {
+    show();
+    expect(screen.getByRole("columnheader", { name: /Categoría/ })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Categoría" })).toBeNull();
   });
 
   it("abre el detalle una sola vez y Contar no lo abre", () => {
