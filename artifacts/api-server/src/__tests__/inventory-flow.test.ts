@@ -271,6 +271,26 @@ describe("ciclo", () => {
     expect(inventory.map(r => r["Diferencia del Producto"])).toEqual([0, 0, 0]);
   });
 
+  it("el Excel del ciclo abierto usa el último saldo cargado, no el del inicio", async () => {
+    await count("p1", [{ weight: "1400" }]);
+    await rows("delete from balance_records");
+    for (const i of [1, 2]) {
+      await rows("insert into balance_records(id,warehouse,type,code,product_description,unit,quantity,balance_date,ultimo_consumo,batch_id,source,registered_by) values ($1,'Q1','Q',$2,'x','KG',1200,'2026-12-29','2026-12-28','b2','NOW','u-admin')", [`n${i}`, `000${i}-0001`]);
+    }
+    const url = `/reports/export/inventory-cycle-progress?cycleId=${cycleId}`;
+    const [counted, pending] = await sheet(request(app).get(url), "Diferencias");
+    // La diferencia sigue siendo contra el saldo del momento del conteo.
+    expect(counted).toMatchObject({ "Saldo NOW": 1200, "Saldo al Contar": 1470, "Conteo Físico": 1400, "Diferencia": -70 });
+    expect(pending).toMatchObject({ "Saldo NOW": 1200, "Estado": "Pendiente" });
+    expect(pending).not.toHaveProperty("Saldo Inicial");
+    expect(Math.round(Number(pending!["Últ. Consumo"]))).toBe(46384); // 28/12/2026 en número de Excel
+
+    await request(app).post(`/inventory-cycles/${cycleId}/close`).set(as("supervisor")).send({ markPendingAsSkipped: true });
+    const [closed] = await sheet(request(app).get(url), "Diferencias");
+    expect(closed).toMatchObject({ "Saldo Inicial": 1470, "Diferencia": -70 });
+    expect(closed).not.toHaveProperty("Saldo NOW");
+  });
+
   it("el avance distingue colorantes de auxiliares", async () => {
     await rows("update products set category='Colorante' where id='p2'");
     const { products } = (await request(app).get(`/inventory-cycles/${cycleId}/progress`).set(as("admin"))).body;
