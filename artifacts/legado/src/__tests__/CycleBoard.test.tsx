@@ -184,7 +184,7 @@ describe("Tablero del conteo cíclico", () => {
   });
 
   it("solo ofrece verificar a quien puede y sobre un conteo sin verificar", () => {
-    const props = { verifying: false, onVerify: vi.fn(), onCount: vi.fn(), onClose: vi.fn() };
+    const props = { canUpdateBalance: true, verifying: false, onVerify: vi.fn(), onCount: vi.fn(), onClose: vi.fn() };
     const { rerender } = render(<ProductDetailDialog product={products[3]!} canVerify {...props} />);
     expect(screen.getByRole("button", { name: "Marcar verificado" })).toBeInTheDocument();
     rerender(<ProductDetailDialog product={products[3]!} canVerify={false} {...props} />);

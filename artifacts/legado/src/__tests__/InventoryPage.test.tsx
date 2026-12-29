@@ -261,6 +261,40 @@ describe("Toma de Inventario", () => {
       expect(screen.queryByRole("button", { name: "Contar Rojo" })).toBeNull();
     });
 
+    it("señala los saldos que cambiaron y al abrir uno permite actualizarlo", async () => {
+      const balanceChange = { quantity: 695.5, balanceDate: "2026-12-29", ultimoConsumo: "2026-12-29", consumptionAlert: true };
+      const changed = at("a", "p1", "2026-12-28T15:00:00Z", 700, { previousBalance: 700, balanceChange, countGroup: { total: 700, parts: 1, systemBalance: 700, difference: 0 } });
+      const records: unknown[] = [changed, log[1], log[2]];
+      renderPage({ records, onSave: () => {
+        records[0] = { ...changed, previousBalance: 695.5, balanceChange: null, countGroup: { total: 700, parts: 1, systemBalance: 695.5, difference: 4.5 } };
+        return json({ previousBalance: 695.5, balanceDate: "2026-12-29", difference: 4.5 });
+      } });
+      expect(await screen.findByText(/1 producto contado cambió de saldo en NOW/)).toBeInTheDocument();
+      expect(screen.getByText("Saldo cambió: 700.00 → 695.50")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Ver cuáles" }));
+      expect(weights()).toEqual(["Soda 28"]);
+
+      fireEvent.click(screen.getByLabelText(/Editar conteo de Soda/));
+      const panel = await screen.findByRole("region", { name: "Cambio de saldo" });
+      expect(within(panel).getByRole("row", { name: "Diferencia 0 +4.50" })).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Actualizar saldo a 695.50 KG" }));
+      // El formulario sigue abierto, con el saldo nuevo y sin el aviso.
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Cambio de saldo" })).toBeNull());
+      expect(screen.getByLabelText("Saldo sistema usado")).toHaveValue(695.5);
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ description: "Nuevo saldo: 695.50 KG. Diferencia: +4.50 KG." }));
+      const [url] = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "POST")!;
+      expect(url).toBe("/api/inventory/a/refresh-balance");
+    });
+
+    it("un operador ve el cambio de saldo, pero no lo actualiza", async () => {
+      user.role = "operator";
+      renderPage({ records: [{ ...log[0], balanceChange: { quantity: 690, balanceDate: null, ultimoConsumo: null, consumptionAlert: false } }] });
+      fireEvent.click(await screen.findByLabelText(/Editar conteo de Soda/));
+      const panel = await screen.findByRole("region", { name: "Cambio de saldo" });
+      expect(within(panel).queryByRole("button")).toBeNull();
+      expect(within(panel).getByText(/supervisor o administrador/)).toBeInTheDocument();
+    });
+
     it("quien solo consulta no puede contar, editar ni borrar", async () => {
       user.role = "readonly";
       renderPage({ records: log });

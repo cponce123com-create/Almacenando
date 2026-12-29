@@ -192,8 +192,7 @@ describe("Inventory Routes", () => {
 
     it("returns 200 with paginated data for an authenticated user", async () => {
       mockRequireAuth("operator");
-      // Handler makes 4 sequential db.select calls:
-      // 1) count query, 2) records, 3) boxes, 4) lastConsumption
+      // El orden de las consultas del handler:
       dbSelectMock
         .mockReturnValueOnce(makeSelectChain([{ total: "3" }]))          // count
         .mockReturnValueOnce(makeSelectChain([{ inventory_records: {
@@ -202,11 +201,14 @@ describe("Inventory Routes", () => {
           outputs: "20", finalBalance: "130", physicalCount: null,
           photoUrl: null, responsible: "Luis", notes: null,
           registeredBy: "user-1", createdAt: new Date(), updatedAt: new Date(),
-        } }]))                                                            // records
+        }, products: { id: "prod-1", type: "Q", code: "0001" } }]))                                                            // records
         .mockReturnValueOnce(makeSelectChain([]))                         // boxes
         .mockReturnValueOnce(makeSelectChain([{
           productId: "prod-1", lastConsumptionDate: "2024-06-01",
-        }]));                                                              // lastConsumption
+        }]))                                                               // lastConsumption
+        .mockReturnValueOnce(makeSelectChain([]))                         // partes del conteo
+        .mockReturnValueOnce(makeSelectChain([]))                         // ciclos activos
+        .mockReturnValueOnce({ rows: [] });                               // último saldo
 
       const res = await request(createApp())
         .get("/api/inventory")

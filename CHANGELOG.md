@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-29 — Actualizar el saldo de un conteo
+
+- El Registro de Conteos señala los productos contados cuyo saldo de NOW cambió, aunque sea por pocos gramos, y permite verlos juntos.
+- Al abrir uno se compara el saldo del conteo con el último de NOW y se puede actualizar sin pesar otra vez. También desde el detalle en Conteo Cíclico.
+- Se actualizan todas las partes del producto y sale de "Recontar". Solo supervisor o administrador; queda en la auditoría.
+- Solo en inventarios abiertos: el ciclo activo o, en almacenes sin ciclo, los últimos 7 días.
+
 ## 2026-12-29 — Registro de Conteos: lo último arriba
 
 - El registro abre con lo último que se contó arriba, con día y hora. Todas las columnas se ordenan y filtran.

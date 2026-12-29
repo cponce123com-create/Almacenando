@@ -4,7 +4,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertCircle, Box, ClipboardList, Loader2, Plus, Search, Trash2, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, Box, ClipboardList, Loader2, Plus, Search, Trash2, X } from "lucide-react";
 import { ColumnHeaders } from "@/components/ColumnHeader";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -66,6 +66,7 @@ export function InventoryLog({ warehouse, records, productMap, lastConsumptionOf
   const [view, setView] = useState(loadView);
   const [search, setSearch] = useState("");
   const [onlyCurrent, setOnlyCurrent] = useState(false);
+  const [onlyChanged, setOnlyChanged] = useState(false);
   const [detail, setDetail] = useState<CycleProduct | null>(null);
   useEffect(() => {
     try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(view)); } catch { /* sin espacio */ }
@@ -93,19 +94,22 @@ export function InventoryLog({ warehouse, records, productMap, lastConsumptionOf
       lastConsumption: product ? lastConsumptionOf(product) : null,
     };
   }), [records, productMap, lastConsumptionOf]);
+  const changedProducts = useMemo(() => new Set(rows.filter(row => row.balanceChange).map(row => row.productId)).size, [rows]);
+  const showChanged = onlyChanged && changedProducts > 0;
   const found = useMemo(() => {
     const words = normalize(search).split(/\s+/).filter(Boolean);
     return rows.filter(row => {
       if (onlyCurrent && !currentOnly.matches(row)) return false;
+      if (showChanged && !row.balanceChange) return false;
       const text = normalize(`${row.code} ${row.name} ${row.location ?? ""} ${row.notes ?? ""}`);
       return words.every(word => text.includes(word));
     });
-  }, [rows, search, onlyCurrent, currentOnly]);
+  }, [rows, search, onlyCurrent, currentOnly, showChanged]);
   const table = view.counted;
   const visible = useMemo(() => sortRows(filterRows(found, COLUMNS, table.filters), COLUMNS, table.sort, latestFirst), [found, table]);
-  const filtered = search.trim() !== "" || onlyCurrent || COLUMNS.some(column => isActive(table.filters[column.id]));
+  const filtered = search.trim() !== "" || onlyCurrent || showChanged || COLUMNS.some(column => isActive(table.filters[column.id]));
   const change = (key: Tab) => (update: (current: TableView) => TableView) => setView(current => ({ ...current, [key]: update(current[key]) }));
-  const clearFilters = () => { setSearch(""); setOnlyCurrent(false); change("counted")(current => ({ ...current, filters: {} })); };
+  const clearFilters = () => { setSearch(""); setOnlyCurrent(false); setOnlyChanged(false); change("counted")(current => ({ ...current, filters: {} })); };
 
   return (
     <div className="space-y-3">
@@ -124,10 +128,18 @@ export function InventoryLog({ warehouse, records, productMap, lastConsumptionOf
         <>
           <CycleProductList source={pending} view="pending" table={view.pending} onTableChange={change("pending")}
             onCount={p => onCount(p.productId)} onOpen={setDetail} readOnly={!canWrite} />
-          <ProductDetailDialog product={detail} canVerify={false} verifying={false} onVerify={() => undefined} readOnly={!canWrite}
+          <ProductDetailDialog product={detail} canVerify={false} canUpdateBalance={canDelete} verifying={false} onVerify={() => undefined} readOnly={!canWrite}
             onCount={p => { setDetail(null); onCount(p.productId); }} onClose={() => setDetail(null)} />
         </>
       ) : (
+        <>
+        {changedProducts > 0 && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-950">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+            <p className="min-w-0 flex-1"><strong>{changedProducts === 1 ? "1 producto contado cambió" : `${changedProducts} productos contados cambiaron`} de saldo en NOW.</strong> Ábrelos para revisar y actualizar el saldo.</p>
+            <button type="button" className="min-h-10 font-semibold underline-offset-2 hover:underline" onClick={() => setOnlyChanged(!showChanged)}>{showChanged ? "Ver todos" : "Ver cuáles"}</button>
+          </div>
+        )}
         <section aria-label="Registro de conteos" className="rounded-xl border border-slate-200 bg-white">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-slate-200 p-3">
             <div className="relative min-w-0 flex-1 max-sm:basis-full">
@@ -169,6 +181,7 @@ export function InventoryLog({ warehouse, records, productMap, lastConsumptionOf
             </div>
           )}
         </section>
+        </>
       )}
     </div>
   );
@@ -210,6 +223,12 @@ function LogRow({ row: r, editable, canDelete, onEdit, onViewBoxes, onDelete }: 
           {r.supersededAt && <span className="font-medium">Reemplazado por un reconteo</span>}
           {r.missingLabel && <span className="font-medium text-amber-800">Falta etiqueta</span>}
         </span>
+        {r.balanceChange && r.countGroup && (
+          <span className="mt-1 flex items-start gap-1 text-xs font-medium text-amber-800">
+            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+            {Math.abs(r.balanceChange.quantity - r.countGroup.systemBalance) < 0.0005 ? "NOW registró consumo" : `Saldo cambió: ${fmt(r.countGroup.systemBalance)} → ${fmt(r.balanceChange.quantity)}`}
+          </span>
+        )}
         {r.notes && <span className="mt-0.5 block text-xs text-slate-500">{r.notes}</span>}
         <span className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-slate-600 lg:hidden">
           <span>Sistema <span className="font-mono">{amount(r.previousBalance)}</span></span>

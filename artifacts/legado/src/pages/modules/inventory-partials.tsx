@@ -2,6 +2,7 @@
 // Keeping this file separate reduces inventory.tsx from ~906 to ~600 lines
 // and makes each sub-component independently testable.
 
+import type { QueryClient } from "@tanstack/react-query";
 import { todayPeru } from "@/lib/date";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { Button } from "@/components/ui/button";
@@ -30,8 +31,11 @@ export interface InventoryRecord {
   /** Fecha en que un reconteo reemplazó este registro. */
   supersededAt?: string | null;
   /** Conteo del producto sumando todas sus partes. */
+  balanceChange?: BalanceChange | null;
   countGroup?: { total: number; parts: number; systemBalance: number; difference: number } | null;
 }
+/** Último saldo de NOW, cuando ya no es el que usó el conteo. */
+export interface BalanceChange { quantity: number; balanceDate: string | null; ultimoConsumo: string | null; consumptionAlert: boolean }
 export interface ProductCount {
   cycle: { id: string; name: string } | null;
   parts: Array<{ id: string; recordDate: string; physicalCount: number; location: string | null; countedBy: string | null }>;
@@ -153,6 +157,14 @@ export const apiJson = async (path: string, opts?: RequestInit) => {
   }
   return res.json();
 };
+
+/** Tras guardar un conteo: actualiza el registro, las estadísticas y el tablero del ciclo. */
+export function refreshCountQueries(client: QueryClient) {
+  for (const key of [
+    "/api/inventory", "/api/inventory/stats", "/api/inventory/product-count", "/api/inventory/count-context", "/api/reports/summary", "/api/locations",
+    "active-cycle", "cycle-progress",
+  ]) void client.invalidateQueries({ queryKey: [key] });
+}
 
 export const apiForm = async (path: string, formData: FormData, method = "POST") => {
   const doFetch = (headers: Record<string, string>) =>
